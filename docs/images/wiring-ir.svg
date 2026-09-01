@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680" role="img" aria-labelledby="title desc">
+  <title id="title">ESP32-4848S040 与 HS-S29A 红外发射模块接线图</title>
+  <desc id="desc">HS-S29A 的 S 接 GPIO43/U0TXD，V 接 5V，G 接 GND。刷写固件时应断开 S 信号线。</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#020617" flood-opacity="0.35"/></filter>
+    <marker id="arrow-red" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#ef4444"/></marker>
+    <marker id="arrow-green" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#22c55e"/></marker>
+    <marker id="arrow-gray" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#cbd5e1"/></marker>
+    <style>.title{font:700 34px 'Segoe UI','Microsoft YaHei',sans-serif;fill:#f8fafc}.subtitle{font:400 18px 'Segoe UI','Microsoft YaHei',sans-serif;fill:#94a3b8}.heading{font:700 24px 'Segoe UI','Microsoft YaHei',sans-serif;fill:#f8fafc}.small{font:400 16px 'Segoe UI','Microsoft YaHei',sans-serif;fill:#94a3b8}.pin{font:700 20px ui-monospace,Consolas,monospace;fill:#f8fafc}.note{font:600 18px 'Segoe UI','Microsoft YaHei',sans-serif;fill:#fde68a}</style>
+  </defs>
+  <rect width="1200" height="680" fill="#0f172a"/>
+  <text x="60" y="62" class="title">ESP32-4848S040 × HS-S29A 红外模块</text>
+  <text x="60" y="96" class="subtitle">低压侧接线示意 · 固件红外输出固定为 GPIO43</text>
+  <g filter="url(#shadow)"><rect x="60" y="140" width="430" height="390" rx="28" fill="#1e293b" stroke="#475569" stroke-width="2"/><rect x="710" y="140" width="430" height="390" rx="28" fill="#1e293b" stroke="#475569" stroke-width="2"/></g>
+  <text x="95" y="190" class="heading">ESP32-4848S040</text><text x="95" y="222" class="small">面板低压引脚</text>
+  <rect x="110" y="270" width="300" height="72" rx="16" fill="#172033" stroke="#22c55e" stroke-width="2"/><text x="140" y="315" class="pin">GPIO43 / U0TXD</text><text x="95" y="366" class="small">P1 pin 2 或 H1 pin 6（二选一）</text>
+  <rect x="110" y="392" width="135" height="70" rx="16" fill="#172033" stroke="#ef4444" stroke-width="2"/><text x="157" y="437" class="pin">5V</text>
+  <rect x="275" y="392" width="135" height="70" rx="16" fill="#172033" stroke="#cbd5e1" stroke-width="2"/><text x="317" y="437" class="pin">GND</text><text x="95" y="492" class="small">H1: 5V pin 8；GND pin 1/2</text>
+  <text x="745" y="190" class="heading">HS-S29A</text><text x="745" y="222" class="small">红外发射模块</text>
+  <rect x="805" y="260" width="240" height="220" rx="24" fill="#111827" stroke="#64748b" stroke-width="2"/><circle cx="865" cy="294" r="18" fill="#0f172a" stroke="#64748b" stroke-width="4"/><circle cx="985" cy="294" r="18" fill="#0f172a" stroke="#64748b" stroke-width="4"/><text x="830" y="352" class="small">Signal</text><text x="973" y="438" class="small">Power</text>
+  <circle cx="850" cy="424" r="22" fill="#172033" stroke="#22c55e" stroke-width="3"/><circle cx="925" cy="424" r="22" fill="#172033" stroke="#ef4444" stroke-width="3"/><circle cx="1000" cy="424" r="22" fill="#172033" stroke="#cbd5e1" stroke-width="3"/><text x="843" y="431" class="pin">S</text><text x="918" y="431" class="pin">V</text><text x="993" y="431" class="pin">G</text>
+  <path d="M410 306 C570 306 660 424 828 424" fill="none" stroke="#22c55e" stroke-width="8" marker-end="url(#arrow-green)"/><path d="M245 427 C265 427 265 492 300 492 C555 492 670 455 903 424" fill="none" stroke="#ef4444" stroke-width="8" marker-end="url(#arrow-red)"/><path d="M410 427 C555 510 770 520 978 424" fill="none" stroke="#cbd5e1" stroke-width="8" marker-end="url(#arrow-gray)"/>
+  <rect x="60" y="570" width="1080" height="70" rx="18" fill="#422006" stroke="#f59e0b" stroke-width="2"/><text x="90" y="614" class="note">刷写前：断开 220V，并拔下 S→GPIO43 信号线；只用 USB 供电。不要把任何低压引脚接到市电侧。</text>
+</svg>

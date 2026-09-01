@@ -1,0 +1,39 @@
+# PlatformIO and editor output
+.pio/
+.pio-local/
+.vscode/
+.idea/
+
+# Local credentials and device-specific configuration
+include/local_config.h
+
+# Build, installation, monitor and transcript logs
+*.log
+*.stdout
+*.stderr
+payment-serial.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local UI design scratch files
+design-system/
+
+# Vendored-library material that is not needed to build the firmware
+lib/Arduino_GFX/.github/
+lib/Arduino_GFX/examples/
+lib/lvgl/.github/
+lib/lvgl/demos/
+lib/lvgl/docs/
+lib/lvgl/env_support/
+lib/lvgl/examples/
+lib/lvgl/LVGL_Arduino/
+lib/lvgl/scripts/
+lib/lvgl/tests/
+lib/lvgl/src/examples/
+lib/lvgl/src/font/*.ttf
+lib/lvgl/src/extra/libs/freetype/*.ttf
+lib/lvgl/.codecov.yml
+lib/lvgl/.editorconfig
+lib/lvgl/.pre-commit-config.yaml
