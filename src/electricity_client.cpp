@@ -83,6 +83,7 @@ struct UsageSnapshot {
   char meter[64]{};
   uint32_t ip = 0;
   uint32_t revision = 0;
+  bool lookback = false;
   String token;
 } latest_usage;
 
@@ -1607,46 +1608,95 @@ bool query_electricity(const String &room_id, ElectricityData *output,
   return true;
 }
 
-// One GET with a private token. In particular, never call read_get() here:
-// it owns the live session and can renew a login or retry a failed request.
-ElectricityError query_usage(const UsageSnapshot &source, int64_t now,
-                             UsageResult *out, bool (*cancelled)() = nullptr) {
+// A private token, without read_get()'s login or retry. Recheck the session
+// and main tasks before each optional request, including the continuation.
+ElectricityError usage_get(const UsageSnapshot &source, bool history,
+                           int32_t start, int32_t end, bool (*cancelled)(),
+                           cJSON **root, cJSON **data) {
   using Error = ElectricityError;
+  if (cancelled && cancelled()) return Error::kOther;
   if (!read_online() || source.ip != uint32_t(WiFi.localIP()))
     return Error::kNetwork;
-  const int32_t today = usage::beijing_day(now);
-  if (today < 0) return Error::kInvalidData;
-  const int32_t until = out->history ? today : today - 1;
   char first[11], last[11];
-  usage::date_text(until - usage::kDays + 1, first);
-  usage::date_text(until, last);
+  usage::date_text(start, first);
+  usage::date_text(end, last);
   String query;
   if (!query.reserve(384)) return Error::kOther;
-  if (out->history) {
+  if (history) {
     query += "RoomID=";
     query += url_encode(source.room);
     query += "&StudentId=&";
   }
   query += "MeterID=";
   query += url_encode(source.meter);
-  query += out->history ? "&startdate=" : "&startDate=";
+  query += history ? "&startdate=" : "&startDate=";
   query += first;
-  query += out->history ? "&enddate=" : "&endDate=";
+  query += history ? "&enddate=" : "&endDate=";
   query += last;
   ReadContext read;
   read.optional = true;
   read.statistics = true;
   read.cancelled = cancelled;
   String error;
+  const char *path = history ? "/v3/XINTF/GetRoomOrderHistory"
+                             : "/v3/XINTF/GetMeterDayValue";
+  return api_get(path, query, source.token, root, data, &error, &read)
+      ? Error::kNone : read.reason;
+}
+
+// Keep the history tab strictly at 30 days. Even if a continuation fails,
+// the empty recent list is still valid and an older confirmed credit survives.
+void query_prior_credit(const UsageSnapshot &source, int32_t today,
+                        usage::PriorCredit *prior, bool (*cancelled)()) {
+  constexpr int window = usage::kLookbackDays - usage::kDays;
+  const int32_t oldest = today - usage::kDays;
   cJSON *root = nullptr, *data = nullptr;
-  const char *path = out->history ? "/v3/XINTF/GetRoomOrderHistory"
-                                  : "/v3/XINTF/GetMeterDayValue";
-  if (!api_get(path, query, source.token, &root, &data, &error, &read))
-    return read.reason;
+  if (usage_get(source, true, oldest - window + 1, oldest, cancelled, &root,
+                &data) != ElectricityError::kNone) return;
+  usage::History older{};
+  const bool ok = usage::parse_history(data, oldest, source.room, source.meter,
+                                      &older, window);
+  cJSON_Delete(root);
+  if (!ok) return;
+  prior->as_of = today;
+  if (!older.count) return;
+  prior->last = older.orders[0];
+  const int32_t first = prior->last.day + 1;
+  if (first >= oldest) return;
+  root = data = nullptr;
+  if (usage_get(source, false, first, oldest - 1, cancelled, &root,
+                &data) != ElectricityError::kNone) return;
+  // One response, disjoint slices. The short first slice excludes both the
+  // recharge date and any stray records outside the requested date range.
+  for (int32_t end = oldest - 1; end >= first; end -= usage::kDays) {
+    if (cancelled && cancelled()) break;
+    usage::Series slice{};
+    if (!usage::parse_series(data, end, &slice, source.room, source.meter)) continue;
+    const auto sum = usage::totals(slice, end - first + 1);
+    prior->earlier.centi_kwh += sum.centi_kwh;
+    prior->earlier.cents += sum.cents;
+    prior->earlier.count += sum.count;
+    prior->earlier.fee_count += sum.fee_count;
+  }
+  cJSON_Delete(root);
+}
+
+ElectricityError query_usage(const UsageSnapshot &source, int64_t now,
+                             UsageResult *out, bool (*cancelled)() = nullptr) {
+  using Error = ElectricityError;
+  const int32_t today = usage::beijing_day(now);
+  if (today < 0) return Error::kInvalidData;
+  const int32_t until = out->history ? today : today - 1;
+  cJSON *root = nullptr, *data = nullptr;
+  const auto result = usage_get(source, out->history, until - usage::kDays + 1,
+                                until, cancelled, &root, &data);
+  if (result != Error::kNone) return result;
   const bool ok = out->history
       ? usage::parse_history(data, until, source.room, source.meter, &out->orders)
       : usage::parse_series(data, until, &out->series, source.room, source.meter);
   cJSON_Delete(root);
+  if (ok && source.lookback && out->history && !out->orders.count)
+    query_prior_credit(source, today, &out->orders.prior, cancelled);
   return ok ? Error::kNone : Error::kInvalidData;
 }
 
@@ -2614,7 +2664,7 @@ bool electricity_take_result(ElectricityResult *result) {
          xQueueReceive(result_queue, result, 0) == pdTRUE;
 }
 
-ElectricityError electricity_start_usage(bool history) {
+ElectricityError electricity_start_usage(bool history, bool lookback) {
   if (usage_running || usage_pending || !electricity_can_change_room())
     return ElectricityError::kOther;
   if (!read_online()) return ElectricityError::kNetwork;
@@ -2628,6 +2678,7 @@ ElectricityError electricity_start_usage(bool history) {
     delete source;
     return ElectricityError::kOther;
   }
+  source->lookback = history && lookback;
   usage_reply = {};
   usage_reply.history = history;
   strlcpy(usage_reply.room, source->room, sizeof(usage_reply.room));

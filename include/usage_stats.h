@@ -8,6 +8,7 @@ namespace usage {
 
 static constexpr int kDays = 30;
 static constexpr int kMaxOrders = 24;
+static constexpr int kLookbackDays = 120;
 
 // Copyable records only. Each metric uses -1 for missing data; zero is real.
 struct Day {
@@ -23,17 +24,25 @@ struct Order {
   int32_t cents;
   uint16_t minute;  // Minutes since local midnight, or 0xffff for date only.
 };
-struct History {
-  int32_t end_day;  // Beijing today, inclusive.
-  Order orders[kMaxOrders];
-  uint16_t count;
-  bool truncated;
-};
 struct Totals {
   int64_t centi_kwh;
   int64_t cents;
   int count;
   int fee_count;
+};
+// Optional continuation when the most recent credit predates the chart.
+// Keep just one credit and the totals strictly preceding the chart window.
+struct PriorCredit {
+  int32_t as_of;
+  Order last;
+  Totals earlier;
+};
+struct History {
+  int32_t end_day;  // Beijing today, inclusive.
+  Order orders[kMaxOrders];
+  uint16_t count;
+  bool truncated;
+  PriorCredit prior;
 };
 
 namespace calendar {
@@ -119,6 +128,45 @@ inline Totals totals(const Series &s, int last_n) {
 inline int month_days(int32_t today) {
   int y, m, d;
   return calendar::split(today, y, m, d) ? d - 1 : 0;
+}
+
+// Daily readings cannot separate consumption before and after a recharge.
+// Include only whole Beijing days after the credit, through yesterday.
+// Each daily mean needs complete coverage of its own metric only.
+struct ChargeAverages {
+  int64_t centi_kwh;
+  int64_t cents;
+};
+
+inline ChargeAverages since_charge_averages(const Series &s, const Order &latest,
+                                           int32_t today, const PriorCredit *prior = nullptr) {
+  ChargeAverages result{-1, -1};
+  if (today <= 0 || today >= calendar::jan1(10000) || s.end_day != today - 1 ||
+      latest.day <= 0 || latest.cents <= 0 ||
+      (latest.minute >= 1440 && latest.minute != 0xffff)) return result;
+  const int days = s.end_day - latest.day;
+  if (days <= 0 || days >= kLookbackDays) return result;
+  Totals sum = totals(s, days);
+  if (days > kDays) {
+    if (!prior || prior->as_of != today || prior->last.day != latest.day) return result;
+    sum.centi_kwh += prior->earlier.centi_kwh;
+    sum.cents += prior->earlier.cents;
+    sum.count += prior->earlier.count;
+    sum.fee_count += prior->earlier.fee_count;
+  }
+  if (sum.count == days) result.centi_kwh = (sum.centi_kwh + days / 2) / days;
+  if (sum.fee_count == days) result.cents = (sum.cents + days / 2) / days;
+  return result;
+}
+
+inline int64_t since_charge_average(const Series &s, const Order &latest,
+                                    int32_t today) {
+  return since_charge_averages(s, latest, today).centi_kwh;
+}
+
+inline int64_t since_charge_fee(const Series &s, const Order &latest,
+                               int32_t today) {
+  return since_charge_averages(s, latest, today).cents;
 }
 
 inline int estimated_days(const Series &s, float balance_yuan) {

@@ -31,6 +31,10 @@ struct State {
   bool wanted = false;
   bool dirty = true;
   bool received_credit = false;
+  bool summary_visible = false;
+  bool retry_after_balance[2]{};
+  uint32_t history_at = 0;
+  bool history_stale = false;
   int span = 7;
   int selected = usage::kDays - 1;
   int page = 0;
@@ -46,10 +50,17 @@ bool has_data() {
   return state.history ? state.orders.end_day > 0 : state.daily.data.end_day > 0;
 }
 
+bool daily_current() {
+  return state.today > 0 && state.daily.data.end_day == state.today - 1;
+}
+
+bool history_current() {
+  return state.today > 0 && state.orders.end_day == state.today &&
+         !state.received_credit && !state.history_stale;
+}
+
 bool current() {
-  if (state.today < 0 || !has_data()) return false;
-  return state.history ? (state.orders.end_day == state.today && !state.received_credit)
-                       : state.daily.data.end_day == state.today - 1;
+  return state.history ? history_current() : daily_current();
 }
 
 void request_if_needed() {
@@ -58,6 +69,12 @@ void request_if_needed() {
 }
 
 void balance(float yuan, bool fresh) {
+  if (fresh) {
+    // A top-up made elsewhere may appear first in the regular balance read.
+    if (state.orders.end_day && isfinite(state.yuan) && yuan > state.yuan + 0.004f)
+      state.history_stale = true;
+    state.retry_after_balance[0] = state.retry_after_balance[1] = false;
+  }
   state.yuan = yuan;
   state.balance_ready = fresh;
   state.last_balance = millis();
@@ -73,6 +90,8 @@ void reset_room() {
 
 void credited() {
   state.received_credit = true;
+  state.balance_ready = false;
+  state.retry_after_balance[1] = false;
   if (pending && pending_history) discard = true;
   state.dirty = true;
 }
@@ -98,13 +117,21 @@ void accept(const UsageResult &r) {
   if (discard || electricity_room.room_id != r.room) return;
   state.dirty = true;
   state.error[r.history] = r.success ? ElectricityError::kNone : r.reason;
+  state.retry_after_balance[r.history] = !r.success;
   state.last_attempt[r.history] = millis();
   state.next_allowed[r.history] = r.success ? 5000UL :
       r.reason == ElectricityError::kRateLimited ? 120000UL : 5000UL;
   if (!r.success) return;
   if (r.history) {
     // Do not put transaction details, order numbers or payment identities in NVS.
+    // Keep an already checked continuation across same-day automatic reads.
+    const auto prior = state.orders.prior;
     state.orders = r.orders;
+    if (!state.orders.count && !state.orders.prior.as_of &&
+        prior.as_of == state.orders.end_day && !state.received_credit)
+      state.orders.prior = prior;
+    state.history_at = millis();
+    state.history_stale = false;
     state.received_credit = false;
     state.page = 0;
   } else {
@@ -162,6 +189,77 @@ void short_date(int32_t day, char *out) {
   if (!*date) { strlcpy(out, "--", 6); return; }
   date[7] = '/';
   strlcpy(out, date + 5, 6);
+}
+
+int remaining_days() {
+  if (!daily_current() || !state.balance_ready || !state.online ||
+      *lv_label_get_text(balance_status_label) || millis() - state.last_balance >= 3600000UL)
+    return -1;
+  return usage::estimated_days(state.daily.data, state.yuan);
+}
+
+// The card is one hit target. Numeric values and their units are drawn on
+// the same baseline without maintaining a second set of label objects.
+void summary_metric(Canvas &c, int center, const char *title, const char *value,
+                    const char *unit, uint32_t ink) {
+  c.center(center - 72, 261, 144, title, kThemeTextMuted);
+  const bool missing = value[0] == '-';
+  const auto *font = strlen(value) <= 7 ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
+  const int width = lv_txt_get_width(value, strlen(value), font, 0, LV_TEXT_FLAG_NONE);
+  const int left = center - (width + (missing ? 0 : 21)) / 2;
+  c.text(left, 287, width + 2, value, missing ? kThemeTextSubtle : ink, font);
+  if (!missing) c.text(left + width + 5, 289, 18, unit, ink);
+}
+
+void draw_summary(lv_event_t *event) {
+  Canvas c{lv_event_get_draw_ctx(event)};
+  c.box(32, 234, 4, 8, kCyan, 1);
+  c.box(39, 230, 4, 12, kCyan, 1);
+  c.box(46, 226, 4, 16, kCyan, 1);
+  c.text(58, 225, 72, "用电统计", kCyan);
+  c.center(429, 226, 26, LV_SYMBOL_RIGHT, kCyan, &lv_font_montserrat_16);
+  c.box(32, 253, 416, 1, 0x2A4B60);
+  c.box(159, 267, 1, 40, 0x2A4B60);
+
+  usage::ChargeAverages avg{-1, -1};
+  char buf[64];
+  const auto &prior = state.orders.prior;
+  const auto &latest = state.orders.count ? state.orders.orders[0] : prior.last;
+  const bool known = history_current() &&
+      (state.orders.count || (prior.as_of == state.today && latest.cents > 0));
+  if (known) {
+    char date[6], clock[8]{}, amount[24];
+    short_date(latest.day, date);
+    if (latest.minute < 1440)
+      snprintf(clock, sizeof(clock), " %02d:%02d", latest.minute / 60, latest.minute % 60);
+    quantity(amount, sizeof(amount), latest.cents, " 元");
+    snprintf(buf, sizeof(buf), "上次充值  %s%s    %s", date, clock, amount);
+    c.text(126, 225, 295, buf, kThemeTextMuted, &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
+    avg = usage::since_charge_averages(state.daily.data, latest, state.today, &prior);
+  } else {
+    const bool failed = state.error[1] != ElectricityError::kNone;
+    const char *msg = electricity_room.room_id.isEmpty() ? "请先设置房间" :
+        history_current() ? (prior.as_of == state.today ? "近 120 天无到账记录" :
+                                                           "近 30 天无到账记录") :
+        !state.online ? "离线" :
+        (pending && !discard) ? "更新中" :
+        failed ? "充值记录更新失败" : "等待更新";
+    c.text(131, 225, 290, msg, kThemeTextMuted, &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
+  }
+  int days = remaining_days();
+  if (days < 0) strlcpy(buf, "--", sizeof(buf));
+  else snprintf(buf, sizeof(buf), "%d", days);
+  summary_metric(c, 88, "预计可用", buf, "天", kCyan);
+  if (known && latest.day >= state.today - 1) {
+    c.center(162, 262, 298, "充值后日均用量和电费", kThemeTextMuted);
+    c.center(162, 288, 298, "暂无完整日数据", kThemeTextSubtle);
+    return;
+  }
+  c.box(314, 267, 1, 40, 0x2A4B60);
+  quantity(buf, sizeof(buf), avg.centi_kwh);
+  summary_metric(c, 237, "充值后日均用量", buf, "度", kThemeText);
+  quantity(buf, sizeof(buf), avg.cents);
+  summary_metric(c, 388, "充值后日均电费", buf, "元", kThemeText);
 }
 
 void draw_plot(Canvas &c) {
@@ -236,9 +334,7 @@ void draw_daily(Canvas &c) {
   quantity(buf, sizeof(buf), range.count == state.span ?
               (range.centi_kwh + state.span / 2) / state.span : -1, " 度");
   c.center(165, 389, 148, buf);
-  const bool recent = current() && state.balance_ready && state.online &&
-      !*lv_label_get_text(balance_status_label) && millis() - state.last_balance < 3600000UL;
-  const int days = recent ? usage::estimated_days(s, state.yuan) : -1;
+  const int days = remaining_days();
   if (days < 0) strlcpy(buf, "--", sizeof(buf));
   else snprintf(buf, sizeof(buf), "%d 天", days);
   c.center(315, 389, 147, buf, days < 0 ? kThemeTextMuted : kCyan);
@@ -438,6 +534,8 @@ void create() {
 }
 
 void open(lv_event_t *) {
+  if (payment_dialog != PaymentDialog::kNone || payment_keyboard_is_visible() ||
+      local_payment_stage != LocalPaymentStage::kNone) return;
   if (electricity_room.room_id.isEmpty()) {
     load_screen(electricity_room_screen);
     begin_room_edit(false);
@@ -455,9 +553,53 @@ void open(lv_event_t *) {
   load_screen(screen);
 }
 
+bool can_read(uint32_t now) {
+  return !pending && state.online && state.today > 0 &&
+      electricity_refresh.idle_for(now, 10000) && !electricity_refresh.limited(now) &&
+      !electricity_is_fetching() && !electricity_is_payment_running() &&
+      !electricity_is_location_querying() && !payment_recovery_pending &&
+      !payment_cancel_pending && !payment_check_pending &&
+      payment_dialog == PaymentDialog::kNone && !payment_keyboard_is_visible() &&
+      local_payment_stage == LocalPaymentStage::kNone;
+}
+
+void start_read(bool history, bool manual = false) {
+  state.dirty = true;
+  const bool lookback = history && (manual || state.orders.prior.as_of != state.today);
+  state.error[history] = electricity_start_usage(history, lookback);
+  if (state.error[history] == ElectricityError::kNone) {
+    pending = true;
+    pending_history = history;
+  } else {
+    state.retry_after_balance[history] = true;
+  }
+}
+
+void poll_summary(uint32_t now) {
+  // Keep the ordinary balance and the keypad independent of both GETs.
+  // Drain one result before starting the other; do not loop on a failed GET.
+  const bool limited = state.error[0] == ElectricityError::kRateLimited &&
+                       now - state.last_attempt[0] < state.next_allowed[0];
+  if (!limited && state.balance_ready && !electricity_room.room_id.isEmpty() &&
+      (!daily_current() || !history_current()) && can_read(now)) {
+    for (bool history : {false, true}) {
+      if (history ? history_current() : daily_current()) continue;
+      if (state.retry_after_balance[history] ||
+          now - state.last_attempt[history] < state.next_allowed[history]) continue;
+      start_read(history);
+      break;
+    }
+  }
+  if (state.dirty) {
+    state.dirty = false;
+    lv_obj_invalidate(usage_button);
+  }
+}
+
 void poll() {
-  if (!screen) return;
-  const bool visible = lv_scr_act() == screen;
+  const bool visible = screen && lv_scr_act() == screen;
+  const bool summary = usage_button && lv_scr_act() == electricity_screen &&
+      !lv_obj_has_flag(usage_button, LV_OBJ_FLAG_HIDDEN);
   if (pending && !electricity_usage_running()) {
     UsageResult result{};
     if (electricity_take_usage(&result)) accept(result);
@@ -470,18 +612,30 @@ void poll() {
     state.save_daily = false;
     store_record("electricity", "daily1", state.daily);
   }
-  if (!visible) return;
+  const bool entering = summary && !state.summary_visible;
+  state.summary_visible = summary;
+  if (!visible && !summary) return;
   if (state.balance_ready && *lv_label_get_text(balance_status_label)) {
     state.balance_ready = false;
     state.dirty = true;
   }
-  if (now - state.last_check >= 1000) {
+  if (entering || now - state.last_check >= 1000) {
     state.last_check = now;
     const int32_t day = usage::beijing_day(time(nullptr));
     if (day != state.today || wifi_ready() != state.online) {
       state.today = day;
       state.online = wifi_ready();
-      request_if_needed();
+      state.dirty = true;
+      if (visible) request_if_needed();
+    }
+    if (entering) {
+      restore();
+      state.dirty = true;
+    }
+    if (history_current() && now - state.history_at >= RefreshPlan::kRegularMs) {
+      state.history_stale = true;
+      state.dirty = true;
+      if (visible && state.history) request_if_needed();
     }
     if (state.balance_ready && now - state.last_balance >= 3600000UL) {
       state.balance_ready = false;
@@ -494,17 +648,13 @@ void poll() {
       }
     }
   }
-  if (state.wanted && !pending && state.online && !cooling_down() &&
-      electricity_refresh.idle_for(now, 10000) && !electricity_refresh.limited(now) &&
-      !electricity_is_fetching() && !electricity_is_payment_running() &&
-      !electricity_is_location_querying() && !payment_recovery_pending) {
+  if (summary) {
+    poll_summary(now);
+    return;
+  }
+  if (state.wanted && !cooling_down() && can_read(now)) {
     state.wanted = false;
-    state.dirty = true;
-    state.error[state.history] = electricity_start_usage(state.history);
-    if (state.error[state.history] == ElectricityError::kNone) {
-      pending = true;
-      pending_history = state.history;
-    }
+    start_read(state.history, true);
   }
   refresh_controls();
 }

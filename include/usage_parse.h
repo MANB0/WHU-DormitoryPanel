@@ -218,12 +218,13 @@ inline bool parse_series(cJSON *data, int32_t yesterday, Series *out) {
 }
 
 inline bool parse_history(cJSON *data, int32_t today, const char *room,
-                          const char *meter, History *out) {
+                          const char *meter, History *out, int window = kDays) {
   if (!out) return false;
   *out = History{};
   out->end_day = today;
   const cJSON *rows = detail::field(data, "orderInfoList");
-  if (today < kDays - 1 || today >= calendar::jan1(10000) ||
+  if (window < 1 || window > kLookbackDays || today < window - 1 ||
+      today >= calendar::jan1(10000) ||
       !room || !*room || !meter || !*meter || !cJSON_IsArray(rows) ||
       !detail::in_scope(data, room, meter)) return false;
   detail::SortKey keys[kMaxOrders]{};
@@ -235,7 +236,7 @@ inline bool parse_history(cJSON *data, int32_t today, const char *room,
     detail::SortKey key{};
     entry.day = detail::parse_day(detail::text(detail::field(row, "orderTime")),
                                   &entry.minute, &key.second);
-    if (entry.day > today || entry.day <= today - kDays) continue;
+    if (entry.day > today || entry.day <= today - window) continue;
     entry.cents = detail::hundredths(detail::field(row, "orderMoney"));
     if (entry.cents <= 0 || !payment_guard::valid_amount(entry.cents)) continue;
     // An order flag can be shared by otherwise unrelated payments.
