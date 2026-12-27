@@ -60,7 +60,7 @@ with (out / "ui.inc").open("w", encoding="utf8") as f:
             f.write("void send_aircon_state(AirconProfile, AirconMode, uint8_t, bool) {}\n")
     f.write("\n}\n")
 (out / "objects.rsp").write_text("\n".join(objects))
-subprocess.run([*cxx, *flags, "-std=c++11", "-I", out, host / "panel.cpp",
+subprocess.run([*cxx, *flags, "-std=c++11", "-I", root / "src", "-I", out, host / "panel.cpp",
                 "@objects.rsp", "-o", exe], check=True)
 subprocess.run([exe], timeout=45, check=True)
 

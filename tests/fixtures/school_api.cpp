@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "cJSON.h"
 #include "electricity_read_policy.h"
+#include "usage_parse.h"
 #ifdef NDEBUG
 #error Require assertions
 #endif
@@ -253,6 +254,12 @@ int main() {
   respond("GetReserve", 200, R"({"Code":0,"Data":{"Result":0}}extra)");
   assert(!api_get("GetReserve", "", "test", &root, &data, &err));
   assert(wire.empty() && logins == 6);
+  // Inconsistent identifiers must not seed a statistics request.
+  meter();
+  ok("GetReserve", R"("meterId":"different","remainPower":"17.25")");
+  daily();
+  run(true);
+  assert(!latest_usage.room[0]);
   // A valid school response may label the meter only in meterType.
   ok("GetRoomMeterInfo",
      R"("meterList":[{"meterId":"x1","meterType":"电表","conType":"预付费"}],"roomInfo":{"SumOtherFee":"2.35"})");
@@ -269,8 +276,41 @@ int main() {
   assert(!get_room_meter("A", "test", &root, &data, &meter_id, nullptr, &err, &ambiguous));
   assert(ambiguous.reason == E::kMeterUnresolved);
   assert(wire.empty() && logins == 6);
+
+  // One statistics call per request, without borrowing or renewing a live
+  // login. Midnight in Beijing is still the preceding UTC calendar date.
+  const int64_t midnight = 1767283200;  // 2026-01-02 00:00:00 UTC+8
+  const UsageSnapshot snapshot = latest_usage;
+  assert(!strcmp(snapshot.room, "A") && !strcmp(snapshot.meter, "x1"));
+  read_session.token = "different-session";
+  tick += electricity_read::kSessionMs + 1;
+  const char *series = "GetMeterDayValue?MeterID=x1&startDate=2025-12-03&endDate=2026-01-01";
+  const char *history = "GetRoomOrderHistory?RoomID=A&StudentId=&MeterID=x1&startdate=2025-12-04&enddate=2026-01-02";
+  UsageResult usage_result{};
+  assert(query_usage(snapshot, midnight, &usage_result, [] { return true; }) == E::kOther);
+  ok(series, R"("roomId":"B","DayValues":[{"curDayTime":"2026-01-01","dayValue":"2.30","dw":"度"}])");
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kInvalidData);
+  ok(series, R"("DayValues":[{"curDayTime":"2026-01-01","dayValue":"2.30","dayUseMeony":"1.23","dw":"度"}])");
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kNone);
+  assert(usage_result.series.days[29].centi_kwh == 230);
+  usage_result.history = true;
+  ok(history, R"("orderInfoList":[])");
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kNone);
+  assert(usage_result.orders.count == 0);
+  respond(history, 401);
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kAuthentication);
+  respond(history, 429);
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kRateLimited);
+  respond(history, 200, "{}", 7001);
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kNetwork);
+  respond(history, 200, std::string(65537, ' '));
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kOther);
+  assert(query_usage(snapshot, 0, &usage_result) == E::kInvalidData);
+  ++WiFi.ip;
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kNetwork);
+  assert(wire.empty() && logins == 6 && read_session.token == "different-session");
   printf(
       "PASS: %u simulated requests; auth renewal, 429, HTML/timeout, optional "
-      "usage, AP loss, cascade\n",
+      "usage, AP loss, cascade, independent statistics\n",
       passed);
 }

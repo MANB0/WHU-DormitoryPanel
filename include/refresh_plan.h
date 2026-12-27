@@ -34,6 +34,13 @@ class RefreshPlan {
     return scheduled_ && !running_ && now - since_ >= delay_;
   }
 
+  // Do not start optional work just before a scheduled balance query.
+  bool idle_for(uint32_t now, uint32_t window_ms) const {
+    if (running_) return false;
+    const uint32_t elapsed = now - since_;
+    return !scheduled_ || (elapsed < delay_ && delay_ - elapsed > window_ms);
+  }
+
   bool limited(uint32_t now) const {
     return limited_ && scheduled_ && now - since_ < delay_;
   }

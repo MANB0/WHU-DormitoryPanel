@@ -131,6 +131,13 @@ lv_obj_t *room_number_dropdown = nullptr;
 lv_obj_t *room_save_button = nullptr;
 lv_obj_t *room_status_label = nullptr;
 lv_obj_t *electricity_room_button = nullptr;
+lv_obj_t *usage_button = nullptr;
+
+namespace usage_view {
+void balance(float yuan, bool fresh);
+void reset_room();
+void credited();
+}
 
 enum class AirconProfile : uint8_t {
   kNone = 0,
@@ -553,6 +560,7 @@ void load_cached_electricity() {
   prefs.end();
   if (!last.valid(electricity_room.room_id.c_str())) return;
   show_electricity_data(last.value);
+  usage_view::balance(last.value.balance_yuan, false);
   set_balance_status("旧数据", true);
 }
 
@@ -595,6 +603,7 @@ void load_cached_payment_order() {
 
 void apply_electricity_data(const ElectricityData &data) {
   show_electricity_data(data);
+  usage_view::balance(data.balance_yuan, true);
   panel_records::Reading last{};
   last.value = data;
   const bool saved = panel_records::copy(last.room, electricity_room.room_id.c_str()) &&
@@ -604,6 +613,7 @@ void apply_electricity_data(const ElectricityData &data) {
 }
 
 void invalidate_electricity_cache() {
+  usage_view::reset_room();
   // A completed order or a partially entered amount belongs to the old room.
   reset_order_ui();
   lv_textarea_set_text(payment_amount_input, "");
@@ -1107,6 +1117,7 @@ void receive_payment_status(const ElectricityPaymentStatus &status) {
     case State::kCredited:
       cached_payment_channel_confirmed = true;
       local_payment_stage = Stage::kCredited;
+      usage_view::credited();
       electricity_refresh.after_credit(millis());
       break;
     case State::kChannelPaid:
@@ -2800,17 +2811,21 @@ void create_aircon_model_screen() {
   render_aircon_view();
 }
 
+#include "usage_view.h"
+
 void create_electricity_screen() {
   electricity_screen = lv_obj_create(nullptr);
   lv_obj_clear_flag(electricity_screen, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_bg_color(electricity_screen, color(kThemeBackground),
                             LV_PART_MAIN);
 
-  lv_obj_t *back = make_button(electricity_screen, "返回", 16, 12, 88, 44,
+  lv_obj_t *back = make_button(electricity_screen, "返回", 16, 12, 72, 44,
                                false);
   lv_obj_add_event_cb(back, show_main_event, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t *title = make_label(electricity_screen, "宿舍电费", 116, 26);
+  lv_obj_t *title = make_label(electricity_screen, "宿舍电费", 98, 26);
   lv_obj_set_style_text_color(title, color(kThemeText), LV_PART_MAIN);
+  usage_button = make_button(electricity_screen, "统计", 172, 12, 76, 44, true);
+  lv_obj_add_event_cb(usage_button, usage_view::open, LV_EVENT_CLICKED, nullptr);
   electricity_room_button =
       make_button(electricity_screen, "房间设置", 256, 12, 120, 44, false);
   lv_obj_add_event_cb(electricity_room_button, show_electricity_room_event,
@@ -3330,6 +3345,7 @@ void loop() {
   poll_payment();
   poll_electricity();
   poll_room_location();
+  usage_view::poll();
   lv_timer_handler();
   if (temperature_pending && millis() - temperature_changed_at >= 180) {
     send_current_aircon_command();

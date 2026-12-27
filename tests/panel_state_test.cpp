@@ -18,6 +18,7 @@ static void refresh() {
   RefreshPlan p;
   uint32_t now = UINT32_MAX - 500;
   assert(!p.due(now));
+  assert(p.idle_for(now, 10000));
   p.connected(now);
   assert(p.due(now));
   // No successful query at boot; retries must still happen, but not per tick.
@@ -25,9 +26,12 @@ static void refresh() {
                              480000, 900000, 900000};
   for (uint32_t delay : delays) {
     p.started();
+    assert(!p.idle_for(now, 10000));
     p.request(now);
     assert(!p.due(now));
     p.failure(now);
+    assert(p.idle_for(now + delay - 10001, 10000));
+    assert(!p.idle_for(now + delay - 10000, 10000));
     assert(!p.due(now + delay - 1));
     now += delay;
     assert(p.due(now));
