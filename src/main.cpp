@@ -279,6 +279,7 @@ void payment_confirm_cancel_event(lv_event_t *event);
 void hide_keyboard();
 void set_button_enabled(lv_obj_t *button, bool enabled);
 void set_button_text(lv_obj_t *button, const char *text);
+void set_payment_status(const char *text, uint32_t foreground);
 void render_payment_view();
 void reset_order_ui();
 bool clear_persisted_payment_order();
@@ -617,7 +618,7 @@ void invalidate_electricity_cache() {
   // A completed order or a partially entered amount belongs to the old room.
   reset_order_ui();
   lv_textarea_set_text(payment_amount_input, "");
-  lv_label_set_text(payment_status_label, "输入金额后选择支付方式");
+  set_payment_status("", kThemeTextMuted);
   set_button_enabled(electricity_refresh_button, true);
   Preferences preferences;
   if (preferences.begin("electricity", false)) {
@@ -717,6 +718,11 @@ void set_button_enabled(lv_obj_t *button, bool enabled) {
 void set_payment_status(const char *text, uint32_t foreground) {
   if (payment_status_label == nullptr) return;
   lv_label_set_text(payment_status_label, text);
+  // Give the actions more room while there is no warning to read.
+  for (auto *button : {wechat_pay_button, alipay_pay_button}) {
+    lv_obj_set_y(button, *text ? 78 : 70);
+    lv_obj_set_height(button, *text ? 46 : 50);
+  }
   uint32_t dark_foreground = kThemeTextMuted;
   if (foreground == 0xDC2626 || foreground == 0x991B1B) {
     dark_foreground = kThemeDanger;
@@ -736,6 +742,21 @@ bool payment_keyboard_is_visible() {
          !lv_obj_has_flag(payment_keyboard, LV_OBJ_FLAG_HIDDEN);
 }
 
+// The summary shares its space with the keypad's editing area or a live
+// order. Keep the amount above y=320 and leave the order layout unchanged.
+void layout_electricity() {
+  if (!payment_form_view || !usage_button) return;
+  const bool expanded = payment_keyboard_is_visible() ||
+                        local_payment_stage != LocalPaymentStage::kNone;
+  if (expanded == lv_obj_has_flag(usage_button, LV_OBJ_FLAG_HIDDEN)) return;
+  auto *panel = lv_obj_get_parent(payment_form_view);
+  if (expanded) lv_obj_add_flag(usage_button, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_clear_flag(usage_button, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_y(panel, expanded ? 216 : 332);
+  lv_obj_set_height(panel, expanded ? 252 : 136);
+  lv_obj_set_y(payment_form_view, expanded ? 33 : 0);
+}
+
 void hide_payment_keyboard() {
   if (payment_keyboard != nullptr) {
     lv_obj_add_flag(payment_keyboard, LV_OBJ_FLAG_HIDDEN);
@@ -743,6 +764,7 @@ void hide_payment_keyboard() {
   if (payment_amount_input != nullptr) {
     lv_obj_clear_state(payment_amount_input, LV_STATE_FOCUSED);
   }
+  layout_electricity();
 }
 
 void show_payment_keyboard() {
@@ -781,6 +803,7 @@ void show_payment_keyboard() {
   lv_keyboard_set_textarea(payment_keyboard, payment_amount_input);
   lv_obj_clear_flag(payment_keyboard, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(payment_keyboard);
+  layout_electricity();
 }
 
 uint32_t payment_amount_cents() {
@@ -846,6 +869,7 @@ bool payment_qr_available() {
 
 void render_payment_view() {
   if (!payment_form_view || !payment_order_view) return;
+  layout_electricity();
   using Stage = LocalPaymentStage;
   const Stage stage = local_payment_stage;
   if (stage == Stage::kNone) {
@@ -888,7 +912,7 @@ void render_payment_view() {
       break;
     case Stage::kCredited:
       state = "缴费成功，电费已到账";
-      hint = "请查看最新余额与抄表时间";
+      hint = "请查看最新余额与刷新时间";
       state_color = kThemeSuccess;
       break;
     case Stage::kExpired:
@@ -2393,8 +2417,8 @@ void keyboard_event(lv_event_t *event) {
 }
 
 void payment_amount_event(lv_event_t *event) {
-  const lv_event_code_t code = lv_event_get_code(event);
-  if (code == LV_EVENT_CLICKED || code == LV_EVENT_FOCUSED) {
+  // Move the field only after release, never under a finger on focus.
+  if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
     show_payment_keyboard();
   }
 }
@@ -2446,7 +2470,7 @@ void start_new_payment_form() {
   reset_order_ui();
   if (payment_amount_input) lv_textarea_set_text(payment_amount_input, "");
   set_payment_busy(was_running);
-  set_payment_status(was_running ? "正在停止旧订单查询…" : "输入金额后选择支付方式",
+  set_payment_status(was_running ? "正在停止旧订单查询…" : "",
                      0x64748B);
 }
 
@@ -2819,15 +2843,13 @@ void create_electricity_screen() {
   lv_obj_set_style_bg_color(electricity_screen, color(kThemeBackground),
                             LV_PART_MAIN);
 
-  lv_obj_t *back = make_button(electricity_screen, "返回", 16, 12, 72, 44,
+  lv_obj_t *back = make_button(electricity_screen, "返回", 16, 12, 88, 44,
                                false);
   lv_obj_add_event_cb(back, show_main_event, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t *title = make_label(electricity_screen, "宿舍电费", 98, 26);
+  lv_obj_t *title = make_label(electricity_screen, "宿舍电费", 142, 24);
   lv_obj_set_style_text_color(title, color(kThemeText), LV_PART_MAIN);
-  usage_button = make_button(electricity_screen, "统计", 172, 12, 76, 44, true);
-  lv_obj_add_event_cb(usage_button, usage_view::open, LV_EVENT_CLICKED, nullptr);
   electricity_room_button =
-      make_button(electricity_screen, "房间设置", 256, 12, 120, 44, false);
+      make_button(electricity_screen, "房间设置", 248, 12, 128, 44, false);
   lv_obj_add_event_cb(electricity_room_button, show_electricity_room_event,
                       LV_EVENT_CLICKED, nullptr);
   electricity_refresh_button =
@@ -2892,24 +2914,32 @@ void create_electricity_screen() {
   lv_obj_set_style_text_color(electricity_refresh_time_label, color(kThemeText),
                               LV_PART_MAIN);
 
+  usage_button = make_panel(electricity_screen, 16, 216, 448, 108, 0x132D40);
+  lv_obj_add_flag(usage_button, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_border_width(usage_button, 1, LV_PART_MAIN);
+  lv_obj_set_style_border_color(usage_button, color(0x296080), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(usage_button, color(0x1A4661), LV_STATE_PRESSED);
+  lv_obj_add_event_cb(usage_button, usage_view::draw_summary, LV_EVENT_DRAW_MAIN, nullptr);
+  lv_obj_add_event_cb(usage_button, usage_view::open, LV_EVENT_CLICKED, nullptr);
+
   lv_obj_t *payment_panel =
-      make_panel(electricity_screen, 16, 216, 448, 252, kThemeSurface);
+      make_panel(electricity_screen, 16, 332, 448, 136, kThemeSurface);
   lv_obj_set_style_border_width(payment_panel, 1, LV_PART_MAIN);
   lv_obj_set_style_border_color(payment_panel, color(kThemeBorder), LV_PART_MAIN);
 
   payment_form_view = lv_obj_create(payment_panel);
   lv_obj_set_pos(payment_form_view, 0, 0);
-  lv_obj_set_size(payment_form_view, 446, 250);
+  lv_obj_set_size(payment_form_view, 446, 134);
   lv_obj_clear_flag(payment_form_view, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_bg_opa(payment_form_view, LV_OPA_TRANSP, LV_PART_MAIN);
   lv_obj_set_style_border_width(payment_form_view, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(payment_form_view, 0, LV_PART_MAIN);
   lv_obj_t *payment_title =
-      make_label(payment_form_view, "电费缴费 · 金额（元）", 16, 14);
+      make_label(payment_form_view, "缴费金额", 16, 24);
   lv_obj_set_style_text_color(payment_title, color(kThemeText), LV_PART_MAIN);
   payment_amount_input = lv_textarea_create(payment_form_view);
-  lv_obj_set_pos(payment_amount_input, 16, 44);
-  lv_obj_set_size(payment_amount_input, 416, 56);
+  lv_obj_set_pos(payment_amount_input, 100, 12);
+  lv_obj_set_size(payment_amount_input, 330, 44);
   lv_textarea_set_one_line(payment_amount_input, true);
   lv_textarea_set_accepted_chars(payment_amount_input, "0123456789.");
   lv_textarea_set_max_length(payment_amount_input, 9);
@@ -2933,14 +2963,14 @@ void create_electricity_screen() {
                       nullptr);
 
   payment_status_label =
-      make_label(payment_form_view, "输入金额后选择支付方式", 16, 116);
+      make_label(payment_form_view, "", 16, 56);
   lv_obj_set_size(payment_status_label, 416, 20);
   lv_label_set_long_mode(payment_status_label, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_color(payment_status_label, color(kThemeTextSubtle),
                               LV_PART_MAIN);
 
   wechat_pay_button =
-      make_button(payment_form_view, "微信支付", 16, 178, 200, 56, true);
+      make_button(payment_form_view, "微信支付", 16, 70, 198, 50, true);
   lv_obj_set_style_bg_color(wechat_pay_button, color(0x07C160), LV_PART_MAIN);
   lv_obj_set_style_bg_color(wechat_pay_button, color(0x059B4C),
                             LV_PART_MAIN | LV_STATE_PRESSED);
@@ -2950,7 +2980,7 @@ void create_electricity_screen() {
           ElectricityPaymentMethod::kWechat)));
 
   alipay_pay_button =
-      make_button(payment_form_view, "支付宝", 232, 178, 200, 56, true);
+      make_button(payment_form_view, "支付宝", 232, 70, 198, 50, true);
   lv_obj_set_style_bg_color(alipay_pay_button, color(0x1677FF), LV_PART_MAIN);
   lv_obj_set_style_bg_color(alipay_pay_button, color(0x0E5FCC),
                             LV_PART_MAIN | LV_STATE_PRESSED);

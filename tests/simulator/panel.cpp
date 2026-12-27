@@ -141,11 +141,14 @@ struct Backend {
 } api;
 struct StatisticsBackend {
   int calls = 0;
+  bool lookback = false;
   bool running = false, ready = false;
   UsageResult result{};
 } stats;
-ElectricityError electricity_start_usage(bool history) {
+ElectricityError electricity_start_usage(bool history, bool lookback) {
   assert(!stats.running && !stats.ready && !api.paying && !api.fetching && !api.querying);
+  assert(!lookback || history);
+  stats.lookback = lookback;
   stats.result = {};
   strlcpy(stats.result.room, api.room.c_str(), sizeof(stats.result.room));
   stats.result.history = history;
@@ -544,7 +547,22 @@ void statistics() {
   assert(stats.calls == 0);
   int reads = api.fetches;
   const int orders = api.orders;
-  tap(usage_button);
+  // Entering electricity loads data without constructing the chart screen.
+  assert(lv_scr_act() == electricity_screen && !page::screen);
+  assert(usage_button->coords.y2 < payment_amount_input->coords.y1);
+  assert(payment_amount_input->coords.y2 < wechat_pay_button->coords.y1);
+  assert(wechat_pay_button->coords.y2 < 468 && alipay_pay_button->coords.y2 < 468);
+  tap(payment_amount_input);
+  page::poll();
+  assert(!lv_obj_is_visible(usage_button) && payment_keyboard_is_visible());
+  assert(payment_amount_input->coords.y2 < payment_keyboard->coords.y1);
+  assert(stats.calls == 0);
+  tap(370, 380);
+  assert(lv_obj_is_visible(usage_button));
+  page::poll();
+  assert(stats.running && !stats.result.history && !page::screen);
+  screen("card-loading");
+  tap(43, 234);
   assert(lv_scr_act() == page::screen);
   page::poll();
   assert(stats.calls == 1 && stats.running && !stats.result.history);
@@ -576,10 +594,6 @@ void statistics() {
   assert(page::state.selected == 28);
   tap(page::back);
   assert(lv_scr_act() == electricity_screen && api.fetches == reads);
-  tap(usage_button);
-  page::poll();
-  assert(stats.calls == 1);
-  tap(page::toggle);
   page::poll();
   assert(stats.calls == 2 && stats.result.history);
   auto &log = stats.result.orders;
@@ -587,11 +601,43 @@ void statistics() {
   log.count = 6;
   for (int i = 0; i < 6; ++i) {
     auto &order = log.orders[i];
-    order.day = log.end_day - 1 - i * 4;
+    order.day = log.end_day - 6 - i * 4;
     order.minute = 580 + i * 143;
     order.cents = 1000 + 500 * (i % 3);
   }
   deliver_stats();
+  const auto &recent = page::state.orders.orders[0];
+  assert(page::remaining_days() > 0 && page::daily_current() && page::history_current());
+  auto avg = usage::since_charge_averages(page::state.daily.data, recent, log.end_day);
+  assert(avg.centi_kwh > 0 && avg.cents > 0);
+  assert(!api.orders && stats.calls == 2 && api.fetches == reads);
+  char day[11], stamp[32];
+  usage::date_text(log.end_day, day);
+  snprintf(stamp, sizeof(stamp), "%s 18:38:58", day);
+  lv_label_set_text(electricity_refresh_time_label, stamp);
+  screen("card");
+  assert(stats.lookback);
+  auto backup = page::state.orders;
+  page::state.orders.orders[0].day = log.end_day;
+  page::state.dirty = true;
+  page::poll();
+  screen("card-recent");
+  auto &record = page::state.orders;
+  record.count = 0;
+  record.prior = {log.end_day, {log.end_day - 41, 12345, 720}, {5000, 2900, 10, 10}};
+  page::state.dirty = true;
+  page::poll();
+  screen("card-older");
+  record = backup;
+  page::state.dirty = true;
+  page::poll();
+  assert(!stats.running);
+  tap(440, 296);
+  page::poll();
+  assert(lv_scr_act() == page::screen && stats.calls == 2 && !stats.running);
+  tap(page::toggle);
+  page::poll();
+  assert(stats.calls == 2 && page::state.history);
   screen("usage-orders");
   tap(page::next);
   assert(page::state.page == 1);
@@ -666,10 +712,48 @@ void statistics() {
   stats.result.orders.end_day = usage::beijing_day(time(nullptr));
   stats.result.orders.count = 1;
   tap(page::back);
+  const auto original = electricity_room.room_id;
+  electricity_room.room_id = "TEST302";
   page::reset_room();
   deliver_stats();
   assert(page::state.orders.count == 0 && !page::has_data());
+  electricity_room.room_id = original;
+  page::reset_room();
   assert(lv_scr_act() == electricity_screen && api.orders == orders);
+  // The card alone must finish both reads. A hidden card must not start work.
+  const int initial = stats.calls;
+  page::balance(36.50f, true);
+  page::state.restored = true;
+  page::poll();
+  assert(stats.running && !stats.result.history);
+  daily_sample();
+  deliver_stats();
+  assert(stats.running && stats.result.history && stats.lookback);
+  stats.result.orders = backup;
+  deliver_stats();
+  assert(page::history_current() && page::daily_current() && !stats.running);
+  for (int i = 0; i < 20; ++i) page::poll();
+  assert(stats.calls == initial + 2 && api.orders == orders && api.fetches == reads);
+  page::balance(48.50f, true);
+  now += 6000;
+  tap(payment_amount_input);
+  page::poll();
+  assert(!stats.running && !page::history_current());
+  tap(370, 380);
+  page::poll();
+  assert(stats.running && stats.result.history);
+  deliver_stats(false);
+  now += 6000;
+  for (int i = 0; i < 20; ++i) page::poll();
+  assert(!stats.running && stats.calls == initial + 3);
+  assert(!page::history_current());
+  page::balance(36.50f, true);
+  page::poll();
+  assert(stats.running && stats.result.history);
+  stats.result.orders = backup;
+  deliver_stats();
+  assert(page::history_current());
+  printf("Card auto-load, cache, keypad, external credit and retry guards: PASS.\n");
   lv_mem_monitor_t report{};
   lv_mem_monitor(&report);
   printf("Usage scope, range, touch, history, disk cache, failure, priority: PASS, LVGL free %u bytes.\n",
@@ -708,11 +792,14 @@ void restart_session() {
 void type_amount() {
   tap(payment_amount_input);
   assert(payment_keyboard_is_visible());
+  assert(!lv_obj_is_visible(usage_button) && payment_amount_input->coords.y2 < 320);
   screen("keypad");
   for (lv_point_t key : {lv_point_t{48, 340}, {145, 340}, {242, 455}, {243, 340}, {48, 380}})
     tap(key.x, key.y);
   tap(370, 380);
   assert(payment_amount_cents() == 1234 && !payment_keyboard_is_visible());
+  assert(lv_obj_is_visible(usage_button));
+  screen("amount-entered");
 }
 void submit(lv_obj_t *method) {
   const int before = api.orders;
@@ -741,6 +828,8 @@ void first_payment() {
   tap(wechat_pay_button);
   tap(payment_confirm_button);
   assert(api.orders == 0 && local_payment_stage == Stage::kNone);
+  screen("payment-error");
+  assert(payment_status_label->coords.y2 < wechat_pay_button->coords.y1);
   writable = true;
   submit(wechat_pay_button);
   qr();
@@ -757,6 +846,7 @@ void first_payment() {
   tap(340, 440);
   assert(!lv_obj_is_visible(payment_qr_overlay));
   screen("waiting");
+  assert(!lv_obj_is_visible(usage_button) && payment_order_view->coords.y1 == 217);
   tap(payment_view_qr_button);
   assert(encodes == 1 && lv_obj_is_visible(payment_qr_overlay));
   status(State::kCredited, true);

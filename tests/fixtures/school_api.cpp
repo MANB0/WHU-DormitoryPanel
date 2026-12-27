@@ -297,6 +297,63 @@ int main() {
   ok(history, R"("orderInfoList":[])");
   assert(query_usage(snapshot, midnight, &usage_result) == E::kNone);
   assert(usage_result.orders.count == 0);
+  assert(!usage_result.orders.prior.as_of && wire.empty());
+
+  UsageSnapshot card = snapshot;
+  card.lookback = true;
+  const int32_t today = usage::beijing_day(midnight);
+  const char *older = "GetRoomOrderHistory?RoomID=A&StudentId=&MeterID=x1&startdate=2025-09-05&enddate=2025-12-03";
+  const char *earlier = "GetMeterDayValue?MeterID=x1&startDate=2025-10-05&endDate=2025-12-02";
+  const char *empty = R"("orderInfoList":[])";
+  const char *prior_orders = R"("orderInfoList":[
+    {"orderTime":"2025-09-05","orderState":"成功","orderMoney":"5.00"},
+    {"orderTime":"2025-10-04 18:27","orderState":"成功","orderMoney":"8.90"},
+    {"orderTime":"2025-12-02","orderState":"未到账","orderMoney":"9.99"},
+    {"orderTime":"2025-12-03","roomId":"B","orderState":"成功","orderMoney":"1"},
+    {"orderTime":"2025-12-04","orderState":"成功","orderMoney":"8"}
+  ])";
+  ok(history, R"("orderInfoList":[{"orderTime":"2025-12-04","orderState":"成功","orderMoney":1}])");
+  assert(query_usage(card, midnight, &usage_result) == E::kNone);
+  auto &prior = usage_result.orders.prior;
+  assert(usage_result.orders.count == 1 && !prior.as_of && wire.empty());
+  ok(history, empty);
+  ok(older, empty);
+  assert(query_usage(card, midnight, &usage_result) == E::kNone);
+  assert(!usage_result.orders.count && prior.as_of == today && !prior.last.day);
+  ok(history, empty);
+  ok(older, R"("orderInfoList":[{"orderTime":"2025-12-02","orderState":"成功","orderMoney":2}])");
+  assert(query_usage(card, midnight, &usage_result) == E::kNone);
+  assert(prior.last.day == today - 31 && !prior.earlier.count && wire.empty());
+  ok(history, empty);
+  ok(older, prior_orders);
+  ok(earlier, R"("DayValues":[
+    {"curDayTime":"2025-10-04","dayValue":99,"dayUseMeony":50},
+    {"curDayTime":"2025-10-05","dayValue":1,"dayUseMeony":"0.58"},
+    {"curDayTime":"2025-10-31","dayValue":5,"dayUseMeony":3},
+    {"curDayTime":"2025-10-31","dayValue":5,"dayUseMeony":3},
+    {"curDayTime":"2025-11-02","dayValue":2},
+    {"curDayTime":"2025-11-03","dayValue":3,"dayUseMeony":1},
+    {"curDayTime":"2025-12-02","dayValue":4,"dayUseMeony":2},
+    {"curDayTime":"2025-12-03","dayValue":99,"dayUseMeony":50}
+  ])");
+  assert(query_usage(card, midnight, &usage_result) == E::kNone);
+  assert(!usage_result.orders.count && prior.as_of == today && prior.last.day == today - 90);
+  assert(prior.last.minute == 1107 && prior.last.cents == 890);
+  assert(prior.earlier.count == 4 && prior.earlier.centi_kwh == 1000);
+  assert(prior.earlier.fee_count == 3 && prior.earlier.cents == 358);
+  ok(history, empty);
+  ok(older, prior_orders);
+  respond(earlier, 200, std::string(65537, ' '));
+  assert(query_usage(card, midnight, &usage_result) == E::kNone);
+  assert(!usage_result.orders.count && prior.last.cents == 890 && !prior.earlier.count);
+  ok(history, empty);
+  respond(older, 429);
+  assert(query_usage(card, midnight, &usage_result) == E::kNone);
+  assert(!usage_result.orders.count && !prior.as_of && wire.empty());
+  query_prior_credit(card, today, &prior, [] { return true; });
+  assert(!prior.as_of && wire.empty());
+  respond(history, 429);
+  assert(query_usage(card, midnight, &usage_result) == E::kRateLimited && wire.empty());
   respond(history, 401);
   assert(query_usage(snapshot, midnight, &usage_result) == E::kAuthentication);
   respond(history, 429);
