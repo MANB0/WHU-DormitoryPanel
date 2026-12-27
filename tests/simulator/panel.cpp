@@ -139,6 +139,27 @@ struct Backend {
   ElectricityPaymentResult qr{};
   ElectricityPaymentStatus status{};
 } api;
+struct StatisticsBackend {
+  int calls = 0;
+  bool running = false, ready = false;
+  UsageResult result{};
+} stats;
+ElectricityError electricity_start_usage(bool history) {
+  assert(!stats.running && !stats.ready && !api.paying && !api.fetching && !api.querying);
+  stats.result = {};
+  strlcpy(stats.result.room, api.room.c_str(), sizeof(stats.result.room));
+  stats.result.history = history;
+  ++stats.calls;
+  stats.running = true;
+  return ElectricityError::kNone;
+}
+bool electricity_usage_running() { return stats.running; }
+bool electricity_take_usage(UsageResult *out) {
+  if (!stats.ready) return false;
+  *out = stats.result;
+  stats.ready = false;
+  return true;
+}
 bool electricity_is_fetching() { return api.fetching; }
 bool electricity_is_location_querying() { return api.querying; }
 bool electricity_is_payment_running() { return api.paying; }
@@ -495,6 +516,165 @@ void refresh_time() {
   }
   puts("Refresh time, status, glyphs, layout, cache, unsynced clock and room change: PASS");
 }
+
+void deliver_stats(bool success = true) {
+  assert(stats.running);
+  stats.result.success = success;
+  stats.result.reason = success ? ElectricityError::kNone : ElectricityError::kNetwork;
+  stats.running = false;
+  stats.ready = true;
+  usage_view::poll();
+  screen();
+  assert(!stats.ready);
+}
+
+void daily_sample() {
+  assert(!stats.result.history);
+  auto &s = stats.result.series;
+  s.end_day = usage::beijing_day(time(nullptr)) - 1;
+  int pattern[] = {352, 586, 401, 245, 522, 374, 497, 279, 409, 518};
+  for (int i = 0; i < usage::kDays; ++i) {
+    const int kwh = pattern[i % 10] + (i * 37) % 99;
+    s.days[i] = {kwh, (kwh * 58 + 50) / 100};
+  }
+}
+
+void statistics() {
+  namespace page = usage_view;
+  assert(stats.calls == 0);
+  int reads = api.fetches;
+  const int orders = api.orders;
+  tap(usage_button);
+  assert(lv_scr_act() == page::screen);
+  page::poll();
+  assert(stats.calls == 1 && stats.running && !stats.result.history);
+  screen("usage-loading");
+  daily_sample();
+  deliver_stats();
+  screen("usage-week");
+  assert(page::current() && page::state.span == 7);
+  tap(page::month);
+  assert(page::state.span == 30);
+  tap(150, 205);
+  assert(page::state.selected == 6);
+  screen("usage-month");
+  tap(page::next);
+  assert(page::state.selected == 7);
+  touch_panel::down = true;
+  for (int x = 75; x <= 440; x += 5) {
+    touch_panel::point = {int16_t(x), 193};
+    now += 50;
+    lv_timer_handler();
+    assert(page::state.selected == (x - page::kPlotLeft) * 30 / page::kPlotWidth);
+  }
+  touch_panel::down = false;
+  screen();
+  tap(150, 205);
+  tap(page::week);
+  assert(page::state.selected == 29);
+  tap(page::prev);
+  assert(page::state.selected == 28);
+  tap(page::back);
+  assert(lv_scr_act() == electricity_screen && api.fetches == reads);
+  tap(usage_button);
+  page::poll();
+  assert(stats.calls == 1);
+  tap(page::toggle);
+  page::poll();
+  assert(stats.calls == 2 && stats.result.history);
+  auto &log = stats.result.orders;
+  log.end_day = usage::beijing_day(time(nullptr));
+  log.count = 6;
+  for (int i = 0; i < 6; ++i) {
+    auto &order = log.orders[i];
+    order.day = log.end_day - 1 - i * 4;
+    order.minute = 580 + i * 143;
+    order.cents = 1000 + 500 * (i % 3);
+  }
+  deliver_stats();
+  screen("usage-orders");
+  tap(page::next);
+  assert(page::state.page == 1);
+  tap(page::prev);
+  assert(page::state.page == 0);
+  tap(page::toggle);
+  page::poll();
+  assert(!page::state.history && stats.calls == 2 && api.fetches == reads);
+  now += 6000;
+  page::poll();
+  tap(page::update);
+  page::poll();
+  assert(stats.running && !stats.result.history);
+  // A scheduled balance read must start while an optional GET is still in flight.
+  now += RefreshPlan::kRegularMs;
+  poll_electricity();
+  ++reads;
+  assert(stats.running && api.fetching && api.fetches == reads);
+  balance(36.50f);
+  deliver_stats(false);
+  assert(page::current() && !*lv_label_get_text(balance_status_label));
+  screen("usage-error");
+  tap(page::back);
+  page::reset_room();
+  page::balance(36.50f, true);
+  tap(usage_button);
+  page::poll();
+  assert(page::current() && stats.calls == 3);
+  assert(page::state.orders.count == 0);
+  lv_mem_monitor_t before{}, after{};
+  for (int i = 0; i <= 50; ++i) {
+    tap(page::month);
+    tap(148, 205);
+    tap(page::week);
+    tap(page::back);
+    tap(usage_button);
+    page::poll();
+    if (!i) lv_mem_monitor(&before);
+  }
+  lv_mem_monitor(&after);
+  assert(before.free_size == after.free_size && stats.calls == 3 && api.fetches == reads);
+  printf("50 statistics reopen cycles and drag: PASS. LVGL free %u / %u bytes.\n",
+         unsigned(before.free_size), unsigned(after.free_size));
+  WiFi.up = false;
+  now += 1100;
+  page::poll();
+  assert(!page::state.online && page::has_data() && !stats.running);
+  screen("usage-offline");
+  WiFi.up = true;
+  now += 1100;
+  page::poll();
+  assert(page::state.online && stats.calls == 3);
+  page::state.daily.data.days[29] = {-1, -1};
+  lv_obj_invalidate(page::screen);
+  screen("usage-partial");
+  tap(page::back);
+  tap(usage_button);
+  tap(page::toggle);
+  page::poll();
+  assert(stats.running);
+  stats.result.orders.end_day = usage::beijing_day(time(nullptr));
+  deliver_stats();
+  assert(page::current() && page::state.orders.count == 0);
+  screen("usage-empty");
+  page::credited();
+  assert(!page::current());
+  now += 6000;
+  page::poll();
+  tap(page::update);
+  page::poll();
+  assert(stats.running && stats.result.history);
+  stats.result.orders.end_day = usage::beijing_day(time(nullptr));
+  stats.result.orders.count = 1;
+  tap(page::back);
+  page::reset_room();
+  deliver_stats();
+  assert(page::state.orders.count == 0 && !page::has_data());
+  assert(lv_scr_act() == electricity_screen && api.orders == orders);
+  lv_mem_monitor_t report{};
+  lv_mem_monitor(&report);
+  printf("Usage scope, range, touch, history, disk cache, failure, priority: PASS, LVGL free %u bytes.\n",
+         unsigned(report.free_size));
+}
 void status(State state, bool wrong_room = false) {
   auto &s = api.status;
   s = {};
@@ -699,6 +879,7 @@ int main() {
   aircon();
   select_room();
   refresh_time();
+  statistics();
   first_payment();
   interrupted();
   cycles();

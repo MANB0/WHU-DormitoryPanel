@@ -157,6 +157,14 @@ struct OrderFields {
   }
 };
 
+inline bool credited_state(const char *state) {
+  return equal(state, "已到账") || equal(state, "到账成功") ||
+         equal(state, "充值成功") || equal(state, "已充值") ||
+         equal(state, "交易成功") || equal(state, "缴费成功") ||
+         equal(state, "成功") || equal(state, "已完成") ||
+         equal(state, "CREDITED") || equal(state, "SUCCESS");
+}
+
 inline bool credited(const char *expected, uint32_t requested,
                      const char *id, const char *journal, const char *flag,
                      uint32_t paid, const char *state) {
@@ -166,11 +174,7 @@ inline bool credited(const char *expected, uint32_t requested,
   }
   // An empty/unknown status, a pending order, a refund or a timestamp shared
   // by two transactions is never evidence that this exact order was credited.
-  return equal(state, "已到账") || equal(state, "到账成功") ||
-         equal(state, "充值成功") || equal(state, "已充值") ||
-         equal(state, "交易成功") || equal(state, "缴费成功") ||
-         equal(state, "成功") || equal(state, "已完成") ||
-         equal(state, "CREDITED") || equal(state, "SUCCESS");
+  return credited_state(state);
 }
 
 enum class Channel : uint8_t { kPending, kPaid, kExpired, kError };

@@ -89,6 +89,7 @@ def main():
             obj = output / "cjson.o"
             subprocess.run([*cc, "-c", opts.cjson / "cJSON.c", "-o", obj], check=True)
             run(TESTS / "fixtures" / "school_api.cpp", "-I", opts.cjson, obj)
+            run(TESTS / "fixtures" / "usage_api.cpp", "-I", opts.cjson, obj)
             run(TESTS / "fixtures" / "payment_client.cpp", "-I", opts.cjson, obj)
         else:
             print("SKIP HTTP fixtures. Use --cjson with a local cJSON 1.7.17 source tree.")

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "usage_stats.h"
 
 // Keep a small, non-sensitive classification for the panel. Never display
 // a server-provided message or an authenticated URL verbatim.
@@ -30,6 +31,20 @@ struct ElectricityResult {
   ElectricityData data;
   char error[160];
 };
+
+// One optional, read-only request against the last successful balance's meter.
+// The UI drains this even after leaving the page. Changing rooms discards it.
+struct UsageResult {
+  char room[32];
+  bool history;
+  bool success;
+  ElectricityError reason;
+  usage::Series series;
+  usage::History orders;
+};
+ElectricityError electricity_start_usage(bool history);
+bool electricity_usage_running();
+bool electricity_take_usage(UsageResult *out);
 
 enum class ElectricityLocationLevel : uint8_t {
   kAreas,

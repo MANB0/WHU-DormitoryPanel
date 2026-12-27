@@ -11,6 +11,7 @@
 #include <new>
 #include <utility>
 #include <cJSON.h>
+#include "usage_parse.h"
 #include <mbedtls/md5.h>
 #include <esp_heap_caps.h>
 #include <esp_tls.h>
@@ -73,6 +74,30 @@ struct ReadSession {
   uint32_t issued = 0;
   uint32_t ip = 0;
 } read_session;
+
+// Published by the balance worker before fetch_running becomes false. The UI
+// copies it only while that worker is idle. Neither the statistics task nor
+// payment code touches the live read session through this copy.
+struct UsageSnapshot {
+  char room[32]{};
+  char meter[64]{};
+  uint32_t ip = 0;
+  uint32_t revision = 0;
+  String token;
+} latest_usage;
+
+void remember_usage_source(const String &room, const String &meter) {
+  latest_usage.room[0] = 0;
+  if (!electricity_read::option_fits(room.c_str(), sizeof(latest_usage.room)) ||
+      !electricity_read::option_fits(meter.c_str(), sizeof(latest_usage.meter)) ||
+      read_session.token.isEmpty() || !read_session.ip) return;
+  latest_usage.token = read_session.token;
+  if (latest_usage.token != read_session.token) return;
+  latest_usage.ip = read_session.ip;
+  if (!++latest_usage.revision) ++latest_usage.revision;
+  strlcpy(latest_usage.meter, meter.c_str(), sizeof(latest_usage.meter));
+  strlcpy(latest_usage.room, room.c_str(), sizeof(latest_usage.room));
+}
 
 void release_location_result(ElectricityLocationResult *result) {
   if (result == nullptr) return;
@@ -1028,6 +1053,8 @@ struct ReadContext {
   electricity_read::RetryBudget budget{millis()};
   bool reused = false;
   bool optional = false;
+  bool statistics = false;
+  bool (*cancelled)() = nullptr;
 };
 
 // Arduino-ESP32 2.0.17's writeToStreamDataBlock() polls connected() and
@@ -1035,13 +1062,15 @@ struct ReadContext {
 // loop while keeping HTTPClient's handling of chunked and fixed responses.
 class ReadSocket final : public WiFiClient {
  public:
-  void start_body(uint32_t timeout_ms) {
+  void start_body(uint32_t timeout_ms, bool (*cancelled)() = nullptr) {
     started_ = millis();
     timeout_ = timeout_ms;
+    cancelled_ = cancelled;
   }
   bool expired() const {
     return timeout_ && (millis() - started_ >= timeout_ ||
-                        WiFi.status() != WL_CONNECTED);
+                        WiFi.status() != WL_CONNECTED ||
+                        (cancelled_ && cancelled_()));
   }
   int available() override { return expired() ? 0 : WiFiClient::available(); }
   uint8_t connected() override { return expired() ? 0 : WiFiClient::connected(); }
@@ -1049,28 +1078,34 @@ class ReadSocket final : public WiFiClient {
  private:
   uint32_t started_ = 0;
   uint32_t timeout_ = 0;
+  bool (*cancelled_)() = nullptr;
 };
 
 class ReadBody final : public StreamString {
  public:
+  explicit ReadBody(size_t limit) : limit_(limit) {}
   using StreamString::write;
   size_t write(const uint8_t *buffer, size_t size) override {
-    if (size > electricity_read::kMaxBodyBytes - length() ||
+    if (size > limit_ - length() ||
         memchr(buffer, 0, size)) return 0;
     return StreamString::write(buffer, size);
   }
+
+ private:
+  const size_t limit_;
 };
 
 bool read_body(HTTPClient &http, ReadSocket &socket, String *body,
                ReadContext *read) {
   const int length = http.getSize();
-  ReadBody buffer;
-  if (length > static_cast<int>(electricity_read::kMaxBodyBytes) ||
+  const size_t limit = read->statistics ? 64UL * 1024 : electricity_read::kMaxBodyBytes;
+  ReadBody buffer(limit);
+  if (length > static_cast<int>(limit) ||
       (length > 0 && !buffer.reserve(length + 1))) {
     read->reason = ElectricityError::kOther;
     return false;
   }
-  socket.start_body(read->optional ? 2500 : 7500);
+  if (!read->statistics) socket.start_body(read->optional ? 2500 : 7500);
   const int bytes = http.writeToStream(&buffer);
   if (socket.expired() || bytes <= 0 || size_t(bytes) != buffer.length() ||
       (length >= 0 && length != bytes)) {
@@ -1101,6 +1136,12 @@ bool api_get(const String &path, const String &query, const String &token,
   if (!token.isEmpty()) {
     http.addHeader("Authorization", "Bearer " + token);
   }
+  // Also bound a slow header or trickling body on optional statistics. Normal
+  // balance, location and payment calls keep their existing timeout policy.
+  if (read && read->statistics) {
+    if (read->cancelled && read->cancelled()) return false;
+    socket.start_body(7000, read->cancelled);
+  }
   const int status = http.GET();
   if (status != HTTP_CODE_OK) {
     http.end();
@@ -1118,7 +1159,12 @@ bool api_get(const String &path, const String &query, const String &token,
     return false;
   }
   http.end();
+  if (read && read->cancelled && read->cancelled()) return false;
   cJSON *root = cJSON_ParseWithOpts(payload.c_str(), nullptr, true);
+  if (read && read->cancelled && read->cancelled()) {
+    cJSON_Delete(root);
+    return false;
+  }
   if (root == nullptr) {
     if (read) read->reason = ElectricityError::kInvalidData;
     *error = "invalid JSON at " + path;
@@ -1511,6 +1557,10 @@ bool query_electricity(const String &room_id, ElectricityData *output,
     return false;
   }
   cJSON *room_info = cJSON_GetObjectItemCaseSensitive(data, "roomInfo");
+  const bool room_matches =
+      usage::in_scope(data, room_id.c_str(), meter_id.c_str()) &&
+      (!cJSON_IsObject(room_info) ||
+       usage::in_scope(room_info, room_id.c_str(), meter_id.c_str()));
   output->arrears_yuan = read_number(room_info, "SumOtherFee");
   cJSON_Delete(root);
 
@@ -1519,6 +1569,7 @@ bool query_electricity(const String &room_id, ElectricityData *output,
     return false;
   }
   output->balance_yuan = read_number(data, "remainPower");
+  const bool meter_matches = usage::in_scope(data, room_id.c_str(), meter_id.c_str());
   String last_read = json_text(data, "readTime");
   if (last_read.isEmpty()) last_read = json_text(data, "LastQueryDate");
   strlcpy(output->last_read, last_read.c_str(), sizeof(output->last_read));
@@ -1528,6 +1579,8 @@ bool query_electricity(const String &room_id, ElectricityData *output,
     *error = "invalid balance in GetReserve";
     return false;
   }
+  if (room_matches && meter_matches) remember_usage_source(room_id, meter_id);
+  else latest_usage.room[0] = 0;
 
   // The balance is authoritative now. A missing or slow historical value
   // must neither discard it nor turn a missing day into a displayed zero.
@@ -1552,6 +1605,49 @@ bool query_electricity(const String &room_id, ElectricityData *output,
   output->yesterday_kwh = read_number(day_entry, "dayValue");
   cJSON_Delete(root);
   return true;
+}
+
+// One GET with a private token. In particular, never call read_get() here:
+// it owns the live session and can renew a login or retry a failed request.
+ElectricityError query_usage(const UsageSnapshot &source, int64_t now,
+                             UsageResult *out, bool (*cancelled)() = nullptr) {
+  using Error = ElectricityError;
+  if (!read_online() || source.ip != uint32_t(WiFi.localIP()))
+    return Error::kNetwork;
+  const int32_t today = usage::beijing_day(now);
+  if (today < 0) return Error::kInvalidData;
+  const int32_t until = out->history ? today : today - 1;
+  char first[11], last[11];
+  usage::date_text(until - usage::kDays + 1, first);
+  usage::date_text(until, last);
+  String query;
+  if (!query.reserve(384)) return Error::kOther;
+  if (out->history) {
+    query += "RoomID=";
+    query += url_encode(source.room);
+    query += "&StudentId=&";
+  }
+  query += "MeterID=";
+  query += url_encode(source.meter);
+  query += out->history ? "&startdate=" : "&startDate=";
+  query += first;
+  query += out->history ? "&enddate=" : "&endDate=";
+  query += last;
+  ReadContext read;
+  read.optional = true;
+  read.statistics = true;
+  read.cancelled = cancelled;
+  String error;
+  cJSON *root = nullptr, *data = nullptr;
+  const char *path = out->history ? "/v3/XINTF/GetRoomOrderHistory"
+                                  : "/v3/XINTF/GetMeterDayValue";
+  if (!api_get(path, query, source.token, &root, &data, &error, &read))
+    return read.reason;
+  const bool ok = out->history
+      ? usage::parse_history(data, until, source.room, source.meter, &out->orders)
+      : usage::parse_series(data, until, &out->series, source.room, source.meter);
+  cJSON_Delete(root);
+  return ok ? Error::kNone : Error::kInvalidData;
 }
 
 bool payment_details_match(const PaymentSession &session,
@@ -2233,6 +2329,56 @@ void location_task(void *parameter) {
   vTaskDelete(nullptr);
 }
 
+// Single mailbox. Only the UI starts requests and consumes replies. A room
+// change can invalidate a request during I/O without waiting for the socket.
+std::atomic<bool> usage_running{false};
+std::atomic<uint32_t> usage_generation{0};
+uint32_t usage_request_generation = 0;
+uint32_t usage_request_revision = 0;
+uint32_t usage_rejected_revision = 0;
+bool usage_pending = false;
+UsageResult usage_reply{};
+constexpr uint32_t kUsageStackBytes = 12 * 1024;
+std::atomic<TaskHandle_t> usage_worker{nullptr};
+
+// Install the hooks once at startup, never while another task is parsing.
+// Hundreds of small nodes in a monthly response would otherwise use internal
+// RAM first. ESP-IDF free() accepts both ordinary and capability allocations.
+void *json_allocate(size_t bytes) {
+  if (usage_worker.load() == xTaskGetCurrentTaskHandle())
+    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return malloc(bytes);
+}
+
+bool usage_headroom(size_t extra) {
+  // Tasks use internal RAM even on a PSRAM-equipped panel. Leave at least a
+  // payment stack's contiguous space and some room for its network buffers.
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  constexpr size_t payment_stack = 24 * 1024;
+  return heap_caps_get_free_size(caps) >= extra + payment_stack + 16 * 1024 &&
+         heap_caps_get_largest_free_block(caps) >= payment_stack;
+}
+
+bool usage_preempted() {
+  return usage_request_generation != usage_generation.load() ||
+         payment_running || fetch_running || location_running;
+}
+
+void usage_task(void *parameter) {
+  auto *source = static_cast<UsageSnapshot *>(parameter);
+  usage_reply.reason = ElectricityError::kOther;
+  if (!usage_preempted() && usage_headroom(0)) {
+    usage_worker = xTaskGetCurrentTaskHandle();
+    usage_reply.reason = query_usage(*source, time(nullptr), &usage_reply,
+                                     usage_preempted);
+    usage_worker = nullptr;
+  }
+  usage_reply.success = usage_reply.reason == ElectricityError::kNone;
+  delete source;
+  usage_running = false;
+  vTaskDelete(nullptr);
+}
+
 void run_payment(void *parameter) {
   const PaymentRequest request = *static_cast<PaymentRequest *>(parameter);
   delete static_cast<PaymentRequest *>(parameter);
@@ -2341,6 +2487,8 @@ bool payment_handoff_pending() {
 
 void electricity_client_begin() {
   if (result_queue == nullptr) {
+    cJSON_Hooks hooks{json_allocate, free};
+    cJSON_InitHooks(&hooks);
     result_queue = xQueueCreate(1, sizeof(ElectricityResult));
   }
   if (payment_result_queue == nullptr) {
@@ -2373,6 +2521,10 @@ bool electricity_set_room_id(const char *room_id) {
     return false;
   }
   strlcpy(selected_room_id, room_id, sizeof(selected_room_id));
+  ++usage_generation;
+  latest_usage = UsageSnapshot{};
+  usage_rejected_revision = 0;
+  usage_pending = false;
   if (result_queue != nullptr) xQueueReset(result_queue);
   return true;
 }
@@ -2460,6 +2612,51 @@ bool electricity_can_start_fetch() {
 bool electricity_take_result(ElectricityResult *result) {
   return !fetch_running && result && result_queue &&
          xQueueReceive(result_queue, result, 0) == pdTRUE;
+}
+
+ElectricityError electricity_start_usage(bool history) {
+  if (usage_running || usage_pending || !electricity_can_change_room())
+    return ElectricityError::kOther;
+  if (!read_online()) return ElectricityError::kNetwork;
+  if (latest_usage.ip != uint32_t(WiFi.localIP()) ||
+      !latest_usage.room[0] || strcmp(latest_usage.room, selected_room_id) ||
+      latest_usage.revision == usage_rejected_revision ||
+      latest_usage.token.isEmpty()) return ElectricityError::kAuthentication;
+  if (!usage_headroom(kUsageStackBytes)) return ElectricityError::kOther;
+  auto *source = new (std::nothrow) UsageSnapshot(latest_usage);
+  if (!source || source->token != latest_usage.token) {
+    delete source;
+    return ElectricityError::kOther;
+  }
+  usage_reply = {};
+  usage_reply.history = history;
+  strlcpy(usage_reply.room, source->room, sizeof(usage_reply.room));
+  usage_request_generation = usage_generation.load();
+  usage_request_revision = source->revision;
+  usage_running = true;
+  if (xTaskCreatePinnedToCore(usage_task, "power_stats", kUsageStackBytes, source,
+                              tskIDLE_PRIORITY, nullptr, 0) != pdPASS) {
+    usage_running = false;
+    delete source;
+    return ElectricityError::kOther;
+  }
+  usage_pending = true;
+  return ElectricityError::kNone;
+}
+
+bool electricity_usage_running() { return usage_running; }
+
+bool electricity_take_usage(UsageResult *out) {
+  if (!out || usage_running || !usage_pending) return false;
+  usage_pending = false;
+  if (usage_request_generation != usage_generation.load() ||
+      strcmp(usage_reply.room, selected_room_id)) return false;
+  // A late 401 must not invalidate a newer balance's token or cause an
+  // implicit login on the next statistics tab.
+  if (usage_reply.reason == ElectricityError::kAuthentication)
+    usage_rejected_revision = usage_request_revision;
+  *out = usage_reply;
+  return true;
 }
 
 uint32_t electricity_payment_cooldown_seconds() {
