@@ -240,7 +240,7 @@ void apply_electricity_data(const ElectricityData &);
 #include "actual.inc"
 void apply_electricity_data(const ElectricityData &) {
   electricity_display_has_data = true;
-  set_balance_status("已更新", false);
+  set_balance_status("", false);
 }
 
 void choose(lv_obj_t *w, unsigned index, void (*cb)(lv_event_t *)) {

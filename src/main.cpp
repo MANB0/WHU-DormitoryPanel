@@ -86,7 +86,7 @@ lv_obj_t *balance_status_label = nullptr;
 lv_obj_t *electricity_balance_value = nullptr;
 lv_obj_t *electricity_usage_value = nullptr;
 lv_obj_t *electricity_arrears_value = nullptr;
-lv_obj_t *electricity_meter_label = nullptr;
+lv_obj_t *electricity_refresh_time_label = nullptr;
 lv_obj_t *electricity_refresh_button = nullptr;
 lv_obj_t *payment_amount_input = nullptr;
 lv_obj_t *payment_keyboard = nullptr;
@@ -529,7 +529,11 @@ void show_electricity_data(const ElectricityData &data) {
   } else {
     lv_label_set_text(electricity_arrears_value, "--.--");
   }
-  lv_label_set_text(electricity_meter_label, *data.last_read ? data.last_read : "--");
+  // Use the timestamp paired with this balance, including when restoring NVS.
+  // A legacy reading or an unsynchronised clock has no usable refresh time.
+  const char *stamp = data.fetched_at;
+  const bool has_time = strlen(stamp) == 19 && strncmp(stamp, "2023-", 5) >= 0;
+  lv_label_set_text(electricity_refresh_time_label, has_time ? stamp : "--");
   electricity_display_has_data = true;
 }
 
@@ -545,8 +549,6 @@ void load_cached_electricity() {
     last.value.balance_yuan = prefs.getFloat("balance", NAN);
     last.value.yesterday_kwh = prefs.getFloat("usage", NAN);
     last.value.arrears_yuan = prefs.getFloat("arrears", NAN);
-    strlcpy(last.value.last_read, prefs.getString("last_read", "--").c_str(),
-            sizeof(last.value.last_read));
   }
   prefs.end();
   if (!last.valid(electricity_room.room_id.c_str())) return;
@@ -598,7 +600,7 @@ void apply_electricity_data(const ElectricityData &data) {
   const bool saved = panel_records::copy(last.room, electricity_room.room_id.c_str()) &&
                      last.valid(electricity_room.room_id.c_str()) &&
                      store_record("electricity", "reading1", last);
-  set_balance_status(saved ? "已更新" : "未保存", !saved);
+  set_balance_status(saved ? "" : "未保存", !saved);
 }
 
 void invalidate_electricity_cache() {
@@ -628,8 +630,8 @@ void invalidate_electricity_cache() {
   if (electricity_arrears_value != nullptr) {
     lv_label_set_text(electricity_arrears_value, "--.--");
   }
-  if (electricity_meter_label != nullptr) {
-    lv_label_set_text(electricity_meter_label, "--");
+  if (electricity_refresh_time_label != nullptr) {
+    lv_label_set_text(electricity_refresh_time_label, "--");
   }
 }
 
@@ -2865,14 +2867,14 @@ void create_electricity_screen() {
   lv_obj_set_pos(electricity_arrears_value, 12, 33);
   make_label(arrears, "元", 112, 39);
 
-  lv_obj_t *meter = make_panel(electricity_screen, 248, 142, 216, 66,
-                               kThemeSurface);
-  style_data_card(meter);
-  make_label(meter, "最近抄表", 12, 8);
-  electricity_meter_label = make_label(meter, "--", 12, 36);
-  lv_obj_set_width(electricity_meter_label, 192);
-  lv_label_set_long_mode(electricity_meter_label, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_text_color(electricity_meter_label, color(kThemeText),
+  lv_obj_t *refresh = make_panel(electricity_screen, 248, 142, 216, 66,
+                                 kThemeSurface);
+  style_data_card(refresh);
+  make_label(refresh, "刷新时间", 12, 8);
+  electricity_refresh_time_label = make_label(refresh, "--", 12, 36);
+  lv_obj_set_width(electricity_refresh_time_label, 192);
+  lv_label_set_long_mode(electricity_refresh_time_label, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_color(electricity_refresh_time_label, color(kThemeText),
                               LV_PART_MAIN);
 
   lv_obj_t *payment_panel =

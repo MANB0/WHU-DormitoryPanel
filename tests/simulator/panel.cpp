@@ -156,8 +156,9 @@ bool electricity_start_location_query(Level level, const char *parent, int16_t f
   api.list = {};
   api.list.success = true;
   api.list.level = level;
-  api.list.count = 1;
-  auto *item = api.list.items = static_cast<ElectricityLocationItem *>(calloc(1, sizeof(ElectricityLocationItem)));
+  api.list.count = level == Level::kRooms ? 2 : 1;
+  auto *item = api.list.items = static_cast<ElectricityLocationItem *>(
+      calloc(api.list.count, sizeof(ElectricityLocationItem)));
   if (level == Level::kAreas) {
     strcpy(item->id, "A1"); strcpy(item->label, "A");
   } else if (level == Level::kBuildings) {
@@ -167,6 +168,7 @@ bool electricity_start_location_query(Level level, const char *parent, int16_t f
   } else {
     assert(!strcmp(parent, "B1") && floor == 3);
     strcpy(item->id, "TEST301"); strcpy(item->label, "301");
+    strcpy(item[1].id, "TEST302"); strcpy(item[1].label, "302");
   }
   return true;
 }
@@ -364,7 +366,8 @@ void aircon() {
   assert(lv_scr_act() == main_screen && !aircon_power);
   puts("IR pairing, confirmation and direct power control: PASS");
 }
-void balance(float yuan) {
+const char fetched[] = "2026-01-02 18:38:58";
+void balance(float yuan, const char *timestamp = fetched) {
   poll_electricity();
   assert(api.fetching);
   api.balance = {};
@@ -372,6 +375,7 @@ void balance(float yuan) {
   api.balance.data.balance_yuan = yuan;
   api.balance.data.yesterday_kwh = 1.23;
   strcpy(api.balance.data.last_read, "2026-01-01 12:30");
+  strlcpy(api.balance.data.fetched_at, timestamp, sizeof(api.balance.data.fetched_at));
   api.balance_ready = true;
   poll_electricity();
 }
@@ -421,6 +425,75 @@ void select_room() {
   tap(electricity_refresh_button);
   balance(36.50f);
   puts("Refresh while idle in settings and late result during same-room save: PASS");
+}
+void refresh_time() {
+  auto *stamp = electricity_refresh_time_label;
+  assert(!strcmp(lv_label_get_text(stamp), fetched));
+  assert(!*lv_label_get_text(balance_status_label));
+  tap(electricity_refresh_button);
+  poll_electricity();
+  assert(api.fetching);
+  api.balance = {};
+  api.balance.reason = ElectricityError::kNetwork;
+  api.balance_ready = true;
+  poll_electricity();
+  screen("refresh-error");
+  assert(!strcmp(lv_label_get_text(stamp), fetched));
+  assert(!strcmp(lv_label_get_text(balance_status_label), "网络失败"));
+
+  // Same balance and school readTime, different local retrieval time.
+  const char updated[] = "2026-01-02 19:08:58";
+  tap(electricity_refresh_button);
+  balance(36.50f, updated);
+  screen("electricity");
+  assert(lv_obj_is_visible(stamp) && !strcmp(lv_label_get_text(stamp), updated));
+  assert(!*lv_label_get_text(balance_status_label));
+  auto *card = lv_obj_get_parent(stamp);
+  auto *heading = lv_obj_get_child(card, 0);
+  assert(!strcmp(lv_label_get_text(heading), "刷新时间"));
+  for (char32_t ch : U"刷新时间") {
+    if (!ch) break;
+    lv_font_glyph_dsc_t glyph{};
+    assert(lv_font_get_glyph_dsc(lv_obj_get_style_text_font(heading, LV_PART_MAIN),
+                                 &glyph, ch, 0) && !glyph.is_placeholder);
+  }
+  const auto *font = lv_obj_get_style_text_font(stamp, LV_PART_MAIN);
+  const auto spacing = lv_obj_get_style_text_letter_space(stamp, LV_PART_MAIN);
+  assert(lv_txt_get_width(updated, strlen(updated), font, spacing, LV_TEXT_FLAG_NONE)
+         <= lv_obj_get_content_width(stamp));
+  assert(stamp->coords.x2 <= card->coords.x2 && stamp->coords.y2 <= card->coords.y2);
+
+  // Restore from flash, including a pre-timestamp record with only last_read.
+  lv_label_set_text(stamp, "--");
+  load_cached_electricity();
+  assert(!strcmp(lv_label_get_text(stamp), updated));
+  assert(!strcmp(lv_label_get_text(balance_status_label), "旧数据"));
+  panel_records::Reading old{};
+  strcpy(old.room, api.room.c_str());
+  old.value = api.balance.data;
+  memset(old.value.fetched_at, 0, sizeof(old.value.fetched_at));
+  assert(store_record("electricity", "reading1", old));
+  load_cached_electricity();
+  assert(!strcmp(lv_label_get_text(stamp), "--"));
+  tap(electricity_refresh_button);
+  balance(36.50f, "1970-01-01 08:00:00");
+  assert(!strcmp(lv_label_get_text(stamp), "--"));
+
+  // Saving another room must clear the previous timestamp before querying.
+  tap(electricity_refresh_button);
+  balance(36.50f);
+  for (int choice : {2, 1}) {
+    assert(!strcmp(lv_label_get_text(stamp), fetched));
+    tap(electricity_room_button);
+    lists();
+    lv_dropdown_set_selected(room_number_dropdown, choice);
+    lv_event_send(room_number_dropdown, LV_EVENT_VALUE_CHANGED, nullptr);
+    tap(room_save_button);
+    assert(api.room == (choice == 2 ? "TEST302" : "TEST301"));
+    assert(!strcmp(lv_label_get_text(stamp), "--"));
+    balance(36.50f);
+  }
+  puts("Refresh time, status, glyphs, layout, cache, unsynced clock and room change: PASS");
 }
 void status(State state, bool wrong_room = false) {
   auto &s = api.status;
@@ -625,6 +698,7 @@ int main() {
   online();
   aircon();
   select_room();
+  refresh_time();
   first_payment();
   interrupted();
   cycles();
