@@ -1,10 +1,24 @@
 #pragma once
 
-#include <Arduino.h>
+#include <stdint.h>
+
+// Keep a small, non-sensitive classification for the panel. Never display
+// a server-provided message or an authenticated URL verbatim.
+enum class ElectricityError : uint8_t {
+  kNone,
+  kUnconfigured,
+  kAuthentication,
+  kNetwork,
+  kInvalidData,
+  kMeterUnresolved,
+  kInvalidBalance,
+  kRateLimited,
+  kOther,
+};
 
 struct ElectricityData {
   float balance_yuan;
-  float yesterday_kwh;
+  float yesterday_kwh;  // NAN when yesterday's reading is unavailable.
   float arrears_yuan;
   char last_read[32];
   char fetched_at[32];
@@ -12,6 +26,7 @@ struct ElectricityData {
 
 struct ElectricityResult {
   bool success;
+  ElectricityError reason;
   ElectricityData data;
   char error[160];
 };
@@ -31,6 +46,7 @@ struct ElectricityLocationItem {
 
 struct ElectricityLocationResult {
   bool success;
+  ElectricityError reason;
   ElectricityLocationLevel level;
   uint16_t count;
   // Allocated to the exact platform response size, preferably in PSRAM.
@@ -46,6 +62,10 @@ enum class ElectricityPaymentMethod : uint8_t {
 
 struct ElectricityPaymentResult {
   bool success;
+  // A school POST may already have reached the server. Never auto-retry it.
+  bool order_uncertain;
+  uint32_t generation;
+  char room_id[32];
   ElectricityPaymentMethod method;
   uint32_t amount_cents;
   uint64_t created_at;
@@ -64,7 +84,7 @@ enum class ElectricityPaymentState : uint8_t {
   // The channel has confirmed payment, but the bounded automatic school-side
   // confirmation window ended without an exact matching credit record.
   kConfirmationPaused,
-  // A reboot/firmware update interrupted the channel session before payment
+  // A reboot, update or timeout interrupted the channel session before payment
   // was confirmed. An explicit exact-order verification did not prove that
   // the school has credited it, so the channel step must remain unconfirmed.
   kVerificationPaused,
@@ -72,6 +92,10 @@ enum class ElectricityPaymentState : uint8_t {
 
 struct ElectricityPaymentStatus {
   ElectricityPaymentState state;
+  // A later coalesced warning must still preserve an earlier channel success.
+  bool channel_confirmed;
+  uint32_t generation;
+  char room_id[32];
   ElectricityPaymentMethod method;
   uint32_t amount_cents;
   uint64_t created_at;
@@ -107,6 +131,7 @@ bool electricity_take_result(ElectricityResult *result);
 bool electricity_start_payment(ElectricityPaymentMethod method,
                                uint32_t amount_cents);
 bool electricity_is_payment_running();
+uint32_t electricity_payment_cooldown_seconds();
 bool electricity_take_payment_result(ElectricityPaymentResult *result);
 bool electricity_take_payment_status(ElectricityPaymentStatus *status);
 
@@ -118,10 +143,13 @@ void electricity_cancel_payment_monitor();
 // channel had already been confirmed before reboot. Channel cookies and the
 // original QR are intentionally not persisted. Set one_shot for the UI's
 // explicit "check again" action after automatic confirmation has paused.
+// Both recovery APIs require the original persisted room, which must still
+// exactly match the room currently selected on the panel.
 bool electricity_start_payment_recovery(ElectricityPaymentMethod method,
                                         uint32_t amount_cents,
                                         uint64_t created_at,
                                         const char *order_id,
+                                        const char *room_id,
                                         float balance_before_yuan,
                                         bool one_shot = false);
 
@@ -131,4 +159,5 @@ bool electricity_start_payment_recovery(ElectricityPaymentMethod method,
 // unless an exact school-side order record is found.
 bool electricity_start_interrupted_payment_verification(
     ElectricityPaymentMethod method, uint32_t amount_cents,
-    uint64_t created_at, const char *order_id, float balance_before_yuan);
+    uint64_t created_at, const char *order_id, const char *room_id,
+    float balance_before_yuan);

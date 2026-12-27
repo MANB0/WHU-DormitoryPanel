@@ -5,7 +5,16 @@
 .idea/
 
 # Local credentials and device-specific configuration
-include/local_config.h
+local_config.h
+local_config.h.*
+.env
+.env.*
+*.dpapi
+*.bin
+*.elf
+*.pem
+*.key
+*.p12
 
 # Build, installation, monitor and transcript logs
 *.log

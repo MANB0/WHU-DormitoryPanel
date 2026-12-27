@@ -1,18 +1,31 @@
 #include "electricity_client.h"
+#include "electricity_read_policy.h"
+#include "payment_transport.h"
+#include "payment_guard.h"
 
+#include <Arduino.h>
 #include <HTTPClient.h>
+#include <StreamString.h>
 #include <WiFi.h>
+#include <atomic>
+#include <new>
+#include <utility>
 #include <cJSON.h>
 #include <mbedtls/md5.h>
 #include <esp_heap_caps.h>
+#include <esp_tls.h>
+#include <http_parser.h>
 #include <esp_system.h>
 #include <freertos/semphr.h>
 #include <sys/time.h>
 #include <time.h>
 
 #include "sm3.h"
-#include "silent_serial.h"
 #include "uECC.h"
+
+// Arduino's WiFiClientSecure ships another esp_crt_bundle.h on the include
+// path. Use the ESP-IDF API backed by the SDK's embedded Mozilla bundle.
+extern "C" esp_err_t esp_crt_bundle_attach(void *conf);
 
 #if __has_include("local_config.h")
 #include "local_config.h"
@@ -38,15 +51,28 @@ constexpr char kPublicKeyHex[] =
     "f6e0a3b695cad8d60acece1af348f534b7f72d312f2966b144248c9c590c930fc";
 
 QueueHandle_t result_queue = nullptr;
-volatile bool fetch_running = false;
+std::atomic<bool> fetch_running{false};
 QueueHandle_t location_result_queue = nullptr;
-volatile bool location_running = false;
+std::atomic<bool> location_running{false};
 QueueHandle_t payment_result_queue = nullptr;
 QueueHandle_t payment_status_queue = nullptr;
-volatile bool payment_running = false;
-volatile uint32_t payment_generation = 0;
+std::atomic<bool> payment_running{false};
+std::atomic<uint32_t> payment_generation{0};
+std::atomic<uint32_t> payment_post_ms{0};
+std::atomic<bool> payment_posted{false};
+// Only the UI thread starts, cancels and drains payments. The worker may
+// publish a status between two UI polls; never deliver it ahead of its QR.
+bool payment_result_pending = false;
 SemaphoreHandle_t school_api_mutex = nullptr;
 char selected_room_id[32] = "";
+
+// Only accessed while holding school_api_mutex. A payment uses its own login
+// and may invalidate the previous school token, so never share one with it.
+struct ReadSession {
+  String token;
+  uint32_t issued = 0;
+  uint32_t ip = 0;
+} read_session;
 
 void release_location_result(ElectricityLocationResult *result) {
   if (result == nullptr) return;
@@ -67,11 +93,13 @@ void clear_location_result_queue() {
 }
 
 ElectricityLocationItem *allocate_location_items(size_t count) {
-  if (count == 0) return nullptr;
+  // Lists can outlive the worker in the UI cache. Never let a large response
+  // consume the internal heap needed for Wi-Fi and the next worker's stack.
+  if (count == 0 || count > electricity_read::kMaxOptions) return nullptr;
   auto *items = static_cast<ElectricityLocationItem *>(heap_caps_calloc(
       count, sizeof(ElectricityLocationItem),
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (items == nullptr) {
+  if (items == nullptr && count <= 32) {
     items = static_cast<ElectricityLocationItem *>(heap_caps_calloc(
         count, sizeof(ElectricityLocationItem), MALLOC_CAP_8BIT));
   }
@@ -85,16 +113,18 @@ enum class PaymentPhase : uint8_t {
   kConfirmingSchool,
 };
 
-volatile PaymentPhase payment_phase = PaymentPhase::kIdle;
+std::atomic<PaymentPhase> payment_phase{PaymentPhase::kIdle};
 
 bool payment_phase_allows_fetch() {
-  return payment_phase == PaymentPhase::kIdle ||
-         payment_phase == PaymentPhase::kWaitingForChannel;
+  const PaymentPhase phase = payment_phase.load();
+  return phase == PaymentPhase::kIdle ||
+         phase == PaymentPhase::kWaitingForChannel;
 }
 
 void lock_school_api() {
   if (school_api_mutex != nullptr) {
     xSemaphoreTake(school_api_mutex, portMAX_DELAY);
+    read_session.token = "";
   }
 }
 
@@ -128,8 +158,7 @@ struct PaymentSession {
   String channel_query_url;
   String channel_referer;
   bool channel_confirmed = false;
-  uint32_t channel_observation_hash = 0;
-  bool channel_observation_seen = false;
+  bool post_started = false;
   CookieJar cookies;
 };
 
@@ -137,6 +166,7 @@ struct LocationRequest {
   ElectricityLocationLevel level;
   char parent_id[32];
   int16_t floor;
+  ElectricityLocationResult *result;
 };
 
 int random_bytes(uint8_t *destination, unsigned size) {
@@ -263,15 +293,6 @@ String json_text(cJSON *object, const char *name) {
   return String();
 }
 
-double json_number(cJSON *object, const char *name, double fallback = 0) {
-  cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
-  if (cJSON_IsNumber(item)) return item->valuedouble;
-  if (cJSON_IsString(item) && item->valuestring != nullptr) {
-    return strtod(item->valuestring, nullptr);
-  }
-  return fallback;
-}
-
 String md5_hex(const String &text) {
   uint8_t digest[16];
   mbedtls_md5(reinterpret_cast<const unsigned char *>(text.c_str()),
@@ -373,10 +394,18 @@ String find_form(const String &html, const String &action_marker = "") {
   }
 }
 
-void append_form_field(String *body, const String &name, const String &value) {
-  if (name.isEmpty()) return;
-  if (!body->isEmpty()) *body += '&';
-  *body += url_encode(name) + "=" + url_encode(value);
+bool append_form_field(String *body, const String &name, const String &value) {
+  const size_t limit = payment_transport::kPostLimit;
+  if (name.isEmpty() ||
+      !payment_transport::within(body->length(), name.length() + value.length() + 1,
+                                 limit)) return false;
+  const String key = url_encode(name);
+  const String data = url_encode(value);
+  if (key.length() < name.length() || data.length() < value.length() ||
+      !payment_transport::within(body->length(), key.length() + data.length() +
+                                 (body->isEmpty() ? 1 : 2), limit)) return false;
+  return (body->isEmpty() || body->concat('&')) && body->concat(key) &&
+         body->concat('=') && body->concat(data);
 }
 
 String build_form_body(const String &html, const String &override_name = "",
@@ -387,7 +416,7 @@ String build_form_body(const String &html, const String &override_name = "",
     const int start = html.indexOf("<input", cursor);
     if (start < 0) break;
     const int end = html.indexOf('>', start);
-    if (end < 0) break;
+    if (end < 0) return {};
     const String tag = html.substring(start, end + 1);
     String type = html_attribute(tag, "type");
     type.toLowerCase();
@@ -396,290 +425,471 @@ String build_form_body(const String &html, const String &override_name = "",
     if (!name.isEmpty() && name != override_name && type != "submit" &&
         type != "button" && type != "file" && type != "radio" &&
         type != "checkbox" && type != "image" && type != "reset") {
-      append_form_field(&body, name, value);
+      if (!append_form_field(&body, name, value)) return {};
     }
     cursor = end + 1;
   }
-  if (!override_name.isEmpty()) {
-    append_form_field(&body, override_name, override_value);
-  }
+  if (!override_name.isEmpty() &&
+      !append_form_field(&body, override_name, override_value)) return {};
   return body;
 }
 
-String absolute_url(const String &base, const String &location) {
-  if (location.startsWith("http://") || location.startsWith("https://")) {
-    return location;
-  }
-  const int scheme = base.indexOf("://");
-  const int path = scheme < 0 ? -1 : base.indexOf('/', scheme + 3);
-  const String origin = path < 0 ? base : base.substring(0, path);
-  if (location.startsWith("/")) return origin + location;
-  const int last_slash = base.lastIndexOf('/');
-  return (last_slash < 0 ? base + "/" : base.substring(0, last_slash + 1)) +
-         location;
-}
+namespace net = payment_transport;
+time_t parse_http_date(const String &date);
 
 String url_without_fragment(String value) {
-  const int fragment = value.indexOf('#');
-  if (fragment >= 0) value.remove(fragment);
+  const int hash = value.indexOf('#');
+  if (hash >= 0) value.remove(hash);
   return value;
 }
 
-struct UrlScope {
-  bool secure = false;
-  String host;
-  String path = "/";
-};
-
-UrlScope url_scope(const String &url) {
-  UrlScope scope;
-  const int scheme_end = url.indexOf("://");
-  if (scheme_end < 0) return scope;
-  scope.secure = url.startsWith("https://");
-  const int authority_start = scheme_end + 3;
-  int path_start = url.indexOf('/', authority_start);
-  const String authority = path_start < 0
-                               ? url.substring(authority_start)
-                               : url.substring(authority_start, path_start);
-  const int port = authority.indexOf(':');
-  scope.host = port < 0 ? authority : authority.substring(0, port);
-  scope.host.toLowerCase();
-  if (path_start >= 0) {
-    int query = url.indexOf('?', path_start);
-    scope.path = query < 0 ? url.substring(path_start)
-                           : url.substring(path_start, query);
-    if (scope.path.isEmpty()) scope.path = "/";
-  }
-  return scope;
+bool payment_origin(const String &url, net::Origin &out) {
+  return net::parse(url.c_str(), url.length(), out);
 }
 
-bool cookie_domain_matches(const String &host, String domain) {
-  domain.toLowerCase();
-  if (domain.startsWith(".")) domain.remove(0, 1);
-  return host == domain || host.endsWith("." + domain);
+String absolute_url(const String &base, const String &location) {
+  net::Origin source;
+  if (!payment_origin(base, source) || location.length() > net::kUrlLimit)
+    return {};
+  String target = url_without_fragment(location);
+  if (target.isEmpty()) return {};
+  if (target.startsWith("//"))
+    return String(source.secure ? "https:" : "http:") + target;
+  const int colon = target.indexOf(':');
+  if (colon >= 0 && size_t(colon) < strcspn(target.c_str(), "/?"))
+    return target;  // Only a validated HTTP(S) URL can ever reach a socket.
+  const String origin = base.substring(0, source.authority_end);
+  if (target.startsWith("/")) return origin + target;
+  String path = base.substring(source.authority_end);
+  const int query = path.indexOf('?');
+  if (query >= 0) path.remove(query);
+  if (path.isEmpty()) path = "/";
+  if (target.startsWith("?")) return origin + path + target;
+  path.remove(path.lastIndexOf('/') + 1);
+  while (target.startsWith("./") || target.startsWith("../")) {
+    if (target.startsWith("../") && path.length() > 1) {
+      path.remove(path.length() - 1);
+      path.remove(path.lastIndexOf('/') + 1);
+    }
+    target.remove(0, target.indexOf('/') + 1);
+  }
+  return origin + path + target;
+}
+
+String payment_path(const String &url, const net::Origin &origin) {
+  const int query = url.indexOf('?', origin.authority_end);
+  String path = url.substring(origin.authority_end,
+                              query < 0 ? url.length() : query);
+  return path.isEmpty() ? String("/") : path;
+}
+
+bool payment_status_origin(const String &url, const String &referer) {
+  net::Origin from, to;
+  const String base = url_without_fragment(referer);
+  const String resolved = absolute_url(base, url);
+  return payment_origin(base, from) && payment_origin(resolved, to) &&
+         net::valid_hop(from, to);
 }
 
 bool cookie_is_expired(const Cookie &cookie) {
   const time_t now = time(nullptr);
-  if (cookie.max_age.valid && cookie.max_age.duration <= 0) return true;
-  if (cookie.max_age.valid &&
-      cookie.date + cookie.max_age.duration < now) return true;
-  return !cookie.max_age.valid && cookie.expires.valid &&
-         cookie.expires.date < now;
+  if (cookie.max_age.valid) {
+    return cookie.max_age.duration <= 0 ||
+           difftime(now, cookie.date) >= cookie.max_age.duration;
+  }
+  return cookie.expires.valid && cookie.expires.date <= now;
+}
+
+bool store_payment_cookie(CookieJar &jar, const net::Origin &origin,
+                          const String &path, const String &line) {
+  // Keep host-only cookies host-only. Arduino 2.0.17's CookieJar infers a
+  // parent domain and can drop a second JSESSIONID on a different path.
+  if (line.length() > net::kCookieLimit) return false;
+  int end = line.indexOf(';');
+  if (end < 0) end = line.length();
+  const int equal = line.indexOf('=');
+  if (equal <= 0 || equal >= end) return true;
+  Cookie cookie{};
+  cookie.name = line.substring(0, equal);
+  cookie.name.trim();
+  if (cookie.name.isEmpty() || strpbrk(cookie.name.c_str(), " ,;=\t")) return true;
+  cookie.value = line.substring(equal + 1, end);
+  cookie.host = origin.host;
+  cookie.date = time(nullptr);
+  const int last = path.lastIndexOf('/');
+  cookie.path = last > 0 ? path.substring(0, last) : String("/");
+  while (end < int(line.length())) {
+    const int start = end + 1;
+    end = line.indexOf(';', start);
+    if (end < 0) end = line.length();
+    const String attr = line.substring(start, end);
+    const int pos = attr.indexOf('=');
+    String key = pos < 0 ? attr : attr.substring(0, pos);
+    String value = pos < 0 ? String() : attr.substring(pos + 1);
+    key.trim();
+    key.toLowerCase();
+    value.trim();
+    if (key == "secure") {
+      if (!origin.secure) return true;
+      cookie.secure = true;
+    } else if (key == "domain") {
+      value.toLowerCase();
+      if (value.startsWith(".")) value.remove(0, 1);
+      if (!net::domain_matches(origin.host, value.c_str())) return true;
+      // Narrow WHU-wide cookies to the gateway. Never forward them to the API.
+      if (origin.site != net::Site::Gateway) {
+        if (net::site_for(value.c_str()) != origin.site) return true;
+        cookie.domain = value;
+      }
+    } else if (key == "path" && value.startsWith("/")) {
+      cookie.path = value;
+    } else if (key == "max-age" && !value.isEmpty()) {
+      char *tail = nullptr;
+      const long age = strtol(value.c_str(), &tail, 10);
+      if (tail && !*tail) {
+        cookie.max_age.valid = true;
+        cookie.max_age.duration = age;
+      }
+    } else if (key == "expires") {
+      value.replace("-", " ");
+      cookie.expires.date = parse_http_date(value);
+      cookie.expires.valid = cookie.expires.date != 0 ||
+                             value.indexOf("1970") >= 0;
+    }
+  }
+  if (cookie.name.startsWith("__Secure-") && !cookie.secure) return true;
+  if (cookie.name.startsWith("__Host-") &&
+      (!cookie.secure || cookie.path != "/" || !cookie.domain.isEmpty()))
+    return true;
+  const String &domain = cookie.domain.isEmpty() ? cookie.host : cookie.domain;
+  for (auto it = jar.begin(); it != jar.end();) {
+    if (cookie_is_expired(*it)) {
+      it = jar.erase(it);
+      continue;
+    }
+    if (it->name == cookie.name && it->path == cookie.path &&
+        (it->domain.isEmpty() ? it->host : it->domain) == domain) {
+      if (it->secure && !origin.secure) return true;
+      it = jar.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (cookie_is_expired(cookie)) return true;
+  if (jar.size() >= net::kJarLimit) return false;
+  auto at = jar.begin();
+  while (at != jar.end() && at->path.length() >= cookie.path.length()) ++at;
+  jar.insert(at, std::move(cookie));  // More specific paths go first.
+  return true;
 }
 
 String cookie_header_for_url(const CookieJar &cookies, const String &url,
-                             size_t *sent_count = nullptr) {
-  const UrlScope scope = url_scope(url);
-  String header;
-  size_t count = 0;
-  for (const Cookie &cookie : cookies) {
-    const String path = cookie.path.isEmpty() ? "/" : cookie.path;
-    if (cookie_is_expired(cookie) ||
-        !cookie_domain_matches(scope.host, cookie.domain) ||
-        !scope.path.startsWith(path) || (cookie.secure && !scope.secure)) {
-      continue;
-    }
-    if (!header.isEmpty()) header += "; ";
-    header += cookie.name + "=" + cookie.value;
-    ++count;
+                             size_t *sent_count = nullptr, bool *ok = nullptr) {
+  if (ok) *ok = false;
+  if (sent_count) *sent_count = 0;
+  net::Origin origin;
+  if (!payment_origin(url, origin)) return {};
+  const String path = payment_path(url, origin);
+  String result;
+  for (const Cookie &c : cookies) {
+    if (cookie_is_expired(c) ||
+        !net::cookie_applies(origin, c.host.c_str(), c.domain.c_str(),
+                             path.c_str(), c.path.c_str(), c.secure)) continue;
+    if (!net::within(result.length(), c.name.length() + c.value.length() + 3,
+                     net::kCookieHeaderLimit) ||
+        (!result.isEmpty() && !result.concat("; ")) ||
+        !result.concat(c.name) || !result.concat('=') || !result.concat(c.value))
+      return {};
+    if (sent_count) ++*sent_count;
   }
-  if (sent_count != nullptr) *sent_count = count;
-  return header;
+  if (ok) *ok = true;
+  return result;
 }
 
-void merge_response_cookies(CookieJar *destination,
-                            const CookieJar &response) {
-  if (destination == nullptr) return;
-  for (const Cookie &incoming : response) {
-    bool found = false;
-    for (auto existing = destination->begin();
-         existing != destination->end();) {
-      if (existing->name == incoming.name &&
-          existing->domain == incoming.domain &&
-          existing->path == incoming.path) {
-        found = true;
-        if (cookie_is_expired(incoming)) {
-          existing = destination->erase(existing);
-        } else {
-          *existing = incoming;
-          ++existing;
-        }
-      } else {
-        ++existing;
-      }
+// ESP-IDF 4.4's HTTP client dispatches partial header values at a network
+// buffer boundary. Feed its underlying HTTP parser directly so Set-Cookie
+// and Location can arrive split over any number of TLS records.
+struct PaymentReply {
+  const net::Origin &origin;
+  const String &path;
+  CookieJar *cookies;
+  String &body;
+  const size_t limit;
+  String name, value, location;
+  size_t header_bytes = 0;
+  bool in_value = false, headers_done = false, done = false;
+  int status = 0;
+
+  PaymentReply(const net::Origin &origin, const String &path, CookieJar *jar,
+               String &body, size_t limit)
+      : origin(origin), path(path), cookies(jar), body(body), limit(limit) {}
+
+  bool finish_header() {
+    if (headers_done) return true;  // Ignore trailers.
+    value.trim();
+    if (!net::safe_text(value.c_str(), value.length(), net::kUrlLimit)) return false;
+    if (name.equalsIgnoreCase("Set-Cookie") && cookies) {
+      if (!store_payment_cookie(*cookies, origin, path, value)) return false;
+    } else if (name.equalsIgnoreCase("Location")) {
+      if (!location.isEmpty() || value.isEmpty()) return false;
+      location = std::move(value);
+    } else if (name.equalsIgnoreCase("Content-Encoding") && limit &&
+               !value.equalsIgnoreCase("identity")) {
+      return false;
     }
-    if (!found && !cookie_is_expired(incoming)) {
-      destination->push_back(incoming);
-    }
+    name.clear();
+    value.clear();
+    in_value = false;
+    return true;
   }
-}
+
+  static PaymentReply &get(http_parser *p) {
+    return *static_cast<PaymentReply *>(p->data);
+  }
+
+  bool append_header(bool field, const char *data, size_t size) {
+    if (!net::within(header_bytes, size, net::kHeaderLimit) ||
+        memchr(data, 0, size)) return false;
+    header_bytes += size;
+    if (headers_done) return true;
+    if (field && in_value && !finish_header()) return false;
+    in_value = !field;
+    String &dest = field ? name : value;
+    return net::within(dest.length(), size, field ? 128 : net::kUrlLimit) &&
+           dest.concat(data, size);
+  }
+
+  static int headers(http_parser *p) {
+    auto &r = get(p);
+    if (!r.finish_header() || r.headers_done) return -1;
+    r.headers_done = true;
+    r.status = p->status_code;
+    if (!r.limit || r.status < 200 || r.status >= 300) {
+      // The channel selector alone exceeds 100 KiB. Only its cookies matter.
+      r.done = true;
+      http_parser_pause(p, 1);
+    } else if (p->content_length != UINT64_MAX &&
+               (p->content_length > r.limit ||
+                !r.body.reserve(static_cast<size_t>(p->content_length)))) {
+      return -1;
+    }
+    return 0;
+  }
+
+  static int data(http_parser *p, const char *data, size_t n) {
+    auto &r = get(p);
+    return net::within(r.body.length(), n, r.limit) && !memchr(data, 0, n) &&
+           r.body.concat(data, n) ? 0 : -1;
+  }
+};
+
+struct PaymentConnection {
+  esp_tls_t *socket = esp_tls_init();
+  const uint32_t started = millis();
+  ~PaymentConnection() {
+    if (socket) esp_tls_conn_destroy(socket);
+  }
+
+  bool active() const {
+    return millis() - started < 30000 && WiFi.status() == WL_CONNECTED;
+  }
+
+  bool send(const String &data) {
+    size_t sent = 0;
+    while (sent < data.length() && active()) {
+      size_t n = data.length() - sent;
+      if (n > 4096) n = 4096;
+      const int written = esp_tls_conn_write(socket, data.c_str() + sent, n);
+      if (written <= 0) return false;
+      sent += written;
+    }
+    return sent == data.length();
+  }
+
+  bool receive(PaymentReply &reply) {
+    http_parser parser{};
+    http_parser_init(&parser, HTTP_RESPONSE);
+    parser.data = &reply;
+    http_parser_settings callbacks{};
+    callbacks.on_header_field = [](http_parser *p, const char *s, size_t n) {
+      return PaymentReply::get(p).append_header(true, s, n) ? 0 : -1;
+    };
+    callbacks.on_header_value = [](http_parser *p, const char *s, size_t n) {
+      return PaymentReply::get(p).append_header(false, s, n) ? 0 : -1;
+    };
+    callbacks.on_headers_complete = PaymentReply::headers;
+    callbacks.on_body = PaymentReply::data;
+    callbacks.on_message_complete = [](http_parser *p) {
+      PaymentReply::get(p).done = true;
+      http_parser_pause(p, 1);
+      return 0;
+    };
+    // WString::concat(ptr, length) also reads the byte following the slice.
+    char buffer[1025];
+    while (active()) {
+      const int n = esp_tls_conn_read(socket, buffer, sizeof(buffer) - 1);
+      if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
+        delay(5);
+        continue;
+      }
+      if (n < 0) return false;
+      buffer[n] = 0;
+      http_parser_execute(&parser, &callbacks, buffer, n);
+      if (reply.done) return reply.headers_done;
+      if (!n || HTTP_PARSER_ERRNO(&parser) != HPE_OK || parser.upgrade)
+        return false;
+    }
+    return false;
+  }
+};
 
 bool http_request(const String &url, const char *method, const String &body,
                   const String &content_type, const String &token,
                   String *payload, String *final_url, String *error,
-                   CookieJar *cookies = nullptr, bool follow_redirects = true,
-                   bool read_response_body = true,
-                   const String &referer = "", bool ajax = false,
-                   int *status_code = nullptr) {
-  HTTPClient http;
-  CookieJar response_cookies;
-  const char *header_keys[] = {"Location", "Set-Cookie"};
-  http.collectHeaders(header_keys, 2);
-  http.setConnectTimeout(10000);
-  http.setTimeout(18000);
-  http.setFollowRedirects(follow_redirects ? HTTPC_STRICT_FOLLOW_REDIRECTS
-                                           : HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  // Arduino-ESP32 2.0.17's CookieJar drops a replacement cookie when two
-  // applications on the same host use the same name (notably JSESSIONID).
-  // Send the persistent jar manually and let an empty per-response jar collect
-  // Set-Cookie values, then merge them correctly by domain + path + name.
-  if (cookies != nullptr) http.setCookieJar(&response_cookies);
-  if (!http.begin(url)) {
-    *error = "HTTP initialization failed";
+                  CookieJar *cookies = nullptr, bool follow_redirects = true,
+                  bool read_response_body = true, const String &referer = "",
+                  bool ajax = false, int *status_code = nullptr,
+                  bool desktop = false, unsigned max_hops = net::kRedirectLimit) {
+  payload->clear();
+  final_url->clear();
+  if (status_code) *status_code = 0;
+  bool post = !strcmp(method, "POST");
+  const bool order = !token.isEmpty();
+  if ((!post && strcmp(method, "GET")) || body.length() > net::kPostLimit ||
+      (post && !ajax && body.isEmpty()) ||
+      !net::safe_text(token.c_str(), token.length(), net::kCookieLimit) ||
+      !net::safe_text(content_type.c_str(), content_type.length(), 128)) {
+    *error = "unsafe or incomplete payment request";
     return false;
   }
-  http.addHeader("User-Agent", "Mozilla/5.0 ESP32-4848S040");
-  http.addHeader("Accept-Encoding", "identity");
-  if (ajax) {
-    http.addHeader("Accept", "application/json, text/javascript, */*; q=0.01");
-    http.addHeader("X-Requested-With", "XMLHttpRequest");
+  String current = url_without_fragment(url);
+  String previous = url_without_fragment(referer);
+  if (ajax) current = absolute_url(previous, current);
+  const uint32_t started = millis();
+  for (unsigned hop = 0; hop <= max_hops && hop <= net::kRedirectLimit; ++hop) {
+    net::Origin target, source;
+    if (!payment_origin(current, target) ||
+        (order && (!post || current != url || !current.startsWith(String(kApiBase) +
+            "/v3/XINTFLg/SetPowerByStudentID_XL3?"))) ||
+        (!read_response_body && target.site != net::Site::Gateway) ||
+        (!order && (target.site == net::Site::School ||
+          (previous.isEmpty() && target.site != net::Site::Gateway))) ||
+        (!previous.isEmpty() && (!payment_origin(previous, source) ||
+          !net::valid_hop(source, target)))) {
+      *error = "untrusted payment address";
+      return false;
+    }
+    if (WiFi.status() != WL_CONNECTED || millis() - started >= 60000) {
+      *error = "payment connection unavailable or timed out";
+      return false;
+    }
+    const String path = payment_path(current, target);
+    const size_t limit = !read_response_body ? 0 :
+                         (order || ajax ? net::kJsonLimit : net::kPageLimit);
+    PaymentReply reply(target, path, cookies, *payload, limit);
+    {
+      String request;
+      bool ok = request.reserve(512 + current.length()) &&
+                request.concat(post ? "POST " : "GET ");
+      if (current[target.authority_end] != '/') ok &= request.concat('/');
+      ok &= request.concat(current.c_str() + target.authority_end);
+      ok &= request.concat(" HTTP/1.1\r\nHost: ");
+      ok &= request.concat(target.host);
+      ok &= request.concat("\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
+      auto header = [&](const char *name, const String &value) {
+        return !value.isEmpty() && request.concat(name) &&
+               request.concat(": ") && request.concat(value) &&
+               request.concat("\r\n");
+      };
+      ok &= header("User-Agent", desktop ?
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "Chrome/124.0 Safari/537.36" : "Mozilla/5.0 ESP32-4848S040");
+      if (ajax) {
+        ok &= header("Accept", "application/json, text/javascript, */*; q=0.01");
+        ok &= header("X-Requested-With", "XMLHttpRequest");
+      } else if (desktop) {
+        ok &= header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+      }
+      if (cookies && !order) {
+        bool valid = false;
+        String value = cookie_header_for_url(*cookies, current, nullptr, &valid);
+        ok &= valid;
+        if (!value.isEmpty()) ok &= header("Cookie", value);
+      }
+      // Only same-origin requests may see the cashier path and order query.
+      if (!previous.isEmpty()) {
+        if (target.same_origin(source)) ok &= header("Referer", previous);
+        else ok &= header("Referer", previous.substring(0, source.authority_end) + "/");
+      }
+      if (order) {
+        ok &= request.concat("Authorization: Bearer ") &&
+              request.concat(token) && request.concat("\r\n");
+      }
+      if (post) {
+        ok &= header("Content-Type", content_type);
+        ok &= header("Content-Length", String(body.length()));
+      }
+      if (!ok || !request.concat("\r\n") || request.length() > net::kHeaderLimit) {
+        *error = "payment request headers too large";
+        return false;
+      }
+
+      esp_tls_cfg_t config{};
+      config.timeout_ms = desktop ? 15000 : 10000;
+      config.is_plain_tcp = !target.secure;
+      if (target.secure) config.crt_bundle_attach = esp_crt_bundle_attach;
+      PaymentConnection conn;
+      if (!conn.socket || esp_tls_conn_new_sync(target.host, strlen(target.host),
+              target.secure ? 443 : 80, &config, conn.socket) != 1) {
+        *error = target.secure ? "payment TLS connection failed"
+                               : "payment connection failed";
+        return false;
+      }
+      if (!conn.send(request) || (post && !conn.send(body))) {
+        *error = "payment send incomplete";
+        return false;
+      }
+      if (!conn.receive(reply)) {
+        payload->clear();
+        *error = "incomplete, invalid or oversized payment response";
+        return false;
+      }
+    }  // Release socket and TLS allocations before any redirect or HTML parsing.
+    if (status_code) *status_code = reply.status;
+    if (reply.status >= 200 && reply.status < 300 && reply.status != 206) {
+      *final_url = order ? String(kApiBase) : current;
+      return !final_url->isEmpty();
+    }
+    if (reply.status < 300 || reply.status >= 400) {
+      *error = "payment HTTP " + String(reply.status);
+      return false;
+    }
+    if (!follow_redirects || !net::redirect_to_get(reply.status, post, order) ||
+        reply.location.isEmpty()) {
+      *error = "payment redirect refused";
+      return false;
+    }
+    String next = absolute_url(current, html_decode(reply.location));
+    if (next.isEmpty() || next == current) {
+      *error = "invalid payment redirect";
+      return false;
+    }
+    previous = std::move(current);
+    current = std::move(next);
+    post = false;
   }
-  if (cookies != nullptr) {
-    const String cookie_header = cookie_header_for_url(*cookies, url);
-    if (!cookie_header.isEmpty()) http.addHeader("Cookie", cookie_header);
-  }
-  if (!referer.isEmpty()) http.addHeader("Referer", referer);
-  if (!content_type.isEmpty()) http.addHeader("Content-Type", content_type);
-  if (!token.isEmpty()) http.addHeader("Authorization", "Bearer " + token);
-  int status = 0;
-  if (strcmp(method, "POST") == 0) {
-    status = http.POST(reinterpret_cast<uint8_t *>(
-                           const_cast<char *>(body.c_str())),
-                       body.length());
-  } else {
-    status = http.GET();
-  }
-  const String redirect_location = http.getLocation();
-  if (read_response_body && status > 0) {
-    *payload = http.getString();
-  } else {
-    // The AxinPay channel selector is currently more than 100 KiB. Its form
-    // fields are fixed, so retaining that page only risks exhausting ESP32
-    // heap. Response headers (including the session cookie) are already
-    // available at this point.
-    payload->clear();
-  }
-  *final_url = redirect_location.isEmpty()
-                   ? url
-                   : absolute_url(url, redirect_location);
-  *final_url = url_without_fragment(*final_url);
-  if (status_code != nullptr) *status_code = status;
-  http.end();
-  merge_response_cookies(cookies, response_cookies);
-  if (status < 200 || status >= 400) {
-    *error = "HTTP " + String(status) + " (" +
-             HTTPClient::errorToString(status) + ") at " + url;
-    return false;
-  }
-  if (!follow_redirects && status >= 300 && status < 400 &&
-      redirect_location.isEmpty()) {
-    *error = "payment gateway redirect has no Location";
-    return false;
-  }
-  return true;
+  *error = "too many payment gateway redirects";
+  return false;
 }
 
 bool http_request_manual_redirects(
     const String &initial_url, const char *initial_method,
     const String &initial_body, const String &content_type, String *payload,
     String *final_url, String *error, CookieJar *cookies,
-    const String &referer = "", uint8_t max_hops = 6) {
-  String current_url = initial_url;
-  String current_method = initial_method;
-  String current_body = initial_body;
-  String current_referer = referer;
-  for (uint8_t hop = 0; hop <= max_hops; ++hop) {
-    HTTPClient http;
-    CookieJar response_cookies;
-    const char *header_keys[] = {"Location", "Set-Cookie"};
-    http.collectHeaders(header_keys, 2);
-    http.setConnectTimeout(15000);
-    http.setTimeout(25000);
-    http.setReuse(false);
-    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-    if (cookies != nullptr) http.setCookieJar(&response_cookies);
-    if (!http.begin(current_url)) {
-      *error = "HTTP initialization failed at " + current_url;
-      return false;
-    }
-    http.addHeader(
-        "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "Chrome/124.0 Safari/537.36");
-    http.addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-    http.addHeader("Accept-Encoding", "identity");
-    http.addHeader("Connection", "close");
-    if (!current_referer.isEmpty()) http.addHeader("Referer", current_referer);
-    if (cookies != nullptr) {
-      const String cookie_header = cookie_header_for_url(*cookies, current_url);
-      if (!cookie_header.isEmpty()) http.addHeader("Cookie", cookie_header);
-    }
-    int status = 0;
-    if (current_method == "POST") {
-      http.addHeader("Content-Type", content_type);
-      status = http.POST(reinterpret_cast<uint8_t *>(
-                             const_cast<char *>(current_body.c_str())),
-                         current_body.length());
-    } else {
-      status = http.GET();
-    }
-    const String location = http.getLocation();
-    Serial.printf("[payment-http] hop=%u status=%d url=%s location=%s\n",
-                  hop, status, current_url.c_str(), location.c_str());
-    if (status < 0) {
-      *error = "HTTP " + String(status) + " (" +
-               HTTPClient::errorToString(status) + ") at " + current_url;
-      http.end();
-      merge_response_cookies(cookies, response_cookies);
-      return false;
-    }
-    if (status >= 300 && status < 400) {
-      if (location.isEmpty()) {
-        *error = "payment redirect has no Location at " + current_url;
-        http.end();
-        merge_response_cookies(cookies, response_cookies);
-        return false;
-      }
-      const String next_url = url_without_fragment(
-          absolute_url(current_url, html_decode(location)));
-      const bool keep_post = status == HTTP_CODE_TEMPORARY_REDIRECT ||
-                             status == HTTP_CODE_PERMANENT_REDIRECT;
-      current_referer = current_url;
-      current_url = next_url;
-      if (!keep_post) {
-        current_method = "GET";
-        current_body.clear();
-      }
-      http.end();
-      merge_response_cookies(cookies, response_cookies);
-      delay(30);
-      continue;
-    }
-    if (status < 200 || status >= 300) {
-      *error = "HTTP " + String(status) + " at " + current_url;
-      http.end();
-      merge_response_cookies(cookies, response_cookies);
-      return false;
-    }
-    *payload = http.getString();
-    *final_url = current_url;
-    http.end();
-    merge_response_cookies(cookies, response_cookies);
-    return true;
-  }
-  *error = "too many payment gateway redirects";
-  return false;
+    const String &referer = "", uint8_t max_hops = net::kRedirectLimit) {
+  return http_request(initial_url, initial_method, initial_body, content_type,
+                      "", payload, final_url, error, cookies, true, true,
+                      referer, false, nullptr, true, max_hops);
 }
 
 bool extract_qr_text(const String &html, const String &url, String *qr_text) {
@@ -800,55 +1010,91 @@ bool use_alipay_result(const String &payload, const String &current_url,
   return true;
 }
 
-void debug_payment_page(const char *stage, const String &url,
-                        const String &payload) {
-  Serial.printf("[payment-debug] %s url=%s bytes=%u\n", stage, url.c_str(),
-                static_cast<unsigned>(payload.length()));
-  int cursor = 0;
-  uint8_t form_index = 0;
-  while (form_index < 6) {
-    const int start = payload.indexOf("<form", cursor);
-    if (start < 0) break;
-    const int end = payload.indexOf('>', start);
-    if (end < 0) break;
-    const String tag = payload.substring(start, end + 1);
-    Serial.printf("[payment-debug] form[%u] action=%s method=%s\n", form_index,
-                  html_attribute(tag, "action").c_str(),
-                  html_attribute(tag, "method").c_str());
-    cursor = end + 1;
-    ++form_index;
-  }
-  cursor = 0;
-  uint8_t input_index = 0;
-  while (input_index < 24) {
-    const int start = payload.indexOf("<input", cursor);
-    if (start < 0) break;
-    const int end = payload.indexOf('>', start);
-    if (end < 0) break;
-    const String tag = payload.substring(start, end + 1);
-    Serial.printf("[payment-debug] input[%u] type=%s name=%s\n",
-                  input_index, html_attribute(tag, "type").c_str(),
-                  html_attribute(tag, "name").c_str());
-    cursor = end + 1;
-    ++input_index;
-  }
-  Serial.printf(
-      "[payment-debug] markers wechat=%d alipay-qr=%d cashier=%d autoform=%d\n",
-      payload.indexOf("weixin://wxpay/") >= 0,
-      payload.indexOf("qr.alipay.com/") >= 0,
-      payload.indexOf("payOrderId=") >= 0,
-      payload.indexOf(".submit()") >= 0);
+double read_number(cJSON *object, const char *name, double fallback = NAN) {
+  cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+  if (cJSON_IsNumber(item) && isfinite(item->valuedouble) &&
+      fabs(item->valuedouble) <= FLT_MAX) return item->valuedouble;
+  return cJSON_IsString(item)
+             ? electricity_read::decimal(item->valuestring, fallback)
+             : fallback;
 }
 
+bool read_online() {
+  return WiFi.status() == WL_CONNECTED && uint32_t(WiFi.localIP()) != 0;
+}
+
+struct ReadContext {
+  ElectricityError reason = ElectricityError::kOther;
+  electricity_read::RetryBudget budget{millis()};
+  bool reused = false;
+  bool optional = false;
+};
+
+// Arduino-ESP32 2.0.17's writeToStreamDataBlock() polls connected() and
+// available() indefinitely if a peer stalls after the headers. Bound that
+// loop while keeping HTTPClient's handling of chunked and fixed responses.
+class ReadSocket final : public WiFiClient {
+ public:
+  void start_body(uint32_t timeout_ms) {
+    started_ = millis();
+    timeout_ = timeout_ms;
+  }
+  bool expired() const {
+    return timeout_ && (millis() - started_ >= timeout_ ||
+                        WiFi.status() != WL_CONNECTED);
+  }
+  int available() override { return expired() ? 0 : WiFiClient::available(); }
+  uint8_t connected() override { return expired() ? 0 : WiFiClient::connected(); }
+
+ private:
+  uint32_t started_ = 0;
+  uint32_t timeout_ = 0;
+};
+
+class ReadBody final : public StreamString {
+ public:
+  using StreamString::write;
+  size_t write(const uint8_t *buffer, size_t size) override {
+    if (size > electricity_read::kMaxBodyBytes - length() ||
+        memchr(buffer, 0, size)) return 0;
+    return StreamString::write(buffer, size);
+  }
+};
+
+bool read_body(HTTPClient &http, ReadSocket &socket, String *body,
+               ReadContext *read) {
+  const int length = http.getSize();
+  ReadBody buffer;
+  if (length > static_cast<int>(electricity_read::kMaxBodyBytes) ||
+      (length > 0 && !buffer.reserve(length + 1))) {
+    read->reason = ElectricityError::kOther;
+    return false;
+  }
+  socket.start_body(read->optional ? 2500 : 7500);
+  const int bytes = http.writeToStream(&buffer);
+  if (socket.expired() || bytes <= 0 || size_t(bytes) != buffer.length() ||
+      (length >= 0 && length != bytes)) {
+    read->reason = ElectricityError::kNetwork;
+    return false;
+  }
+  *body = std::move(static_cast<String &>(buffer));
+  return true;
+}
+
+// The payment path passes no ReadContext. In particular, this low-level
+// transport never repeats payments, order creation or verification requests.
 bool api_get(const String &path, const String &query, const String &token,
-             cJSON **root_out, cJSON **data_out, String *error) {
+             cJSON **root_out, cJSON **data_out, String *error,
+             ReadContext *read = nullptr) {
+  ReadSocket socket;  // HTTPClient borrows this socket for plain HTTP.
   HTTPClient http;
   String url = String(kApiBase) + path;
   if (!query.isEmpty()) url += "?" + query;
-  http.setConnectTimeout(8000);
-  http.setTimeout(12000);
+  if (read) read->reason = ElectricityError::kOther;
+  http.setConnectTimeout(read ? (read->optional ? 2000 : 4500) : 8000);
+  http.setTimeout(read ? (read->optional ? 2500 : 7500) : 12000);
   http.useHTTP10(true);
-  if (!http.begin(url)) {
+  if (!http.begin(socket, url)) {
     *error = "HTTP initialization failed";
     return false;
   }
@@ -856,28 +1102,61 @@ bool api_get(const String &path, const String &query, const String &token,
     http.addHeader("Authorization", "Bearer " + token);
   }
   const int status = http.GET();
-  const String payload = http.getString();
-  http.end();
   if (status != HTTP_CODE_OK) {
+    http.end();
+    if (read) read->reason = electricity_read::http_error(status);
     *error = "HTTP " + String(status) + " at " + path;
     return false;
   }
-  cJSON *root = cJSON_Parse(payload.c_str());
+  String payload;
+  // Bound the GETs used by payment preparation and history checks as well.
+  // A local context provides only diagnostics and never adds a retry.
+  ReadContext diagnostics;
+  if (!read_body(http, socket, &payload, read ? read : &diagnostics)) {
+    http.end();
+    *error = "incomplete response at " + path;
+    return false;
+  }
+  http.end();
+  cJSON *root = cJSON_ParseWithOpts(payload.c_str(), nullptr, true);
   if (root == nullptr) {
+    if (read) read->reason = ElectricityError::kInvalidData;
     *error = "invalid JSON at " + path;
     return false;
   }
-  if (json_number(root, "Code", -1) != 0) {
+  const double code = read_number(root, "Code");
+  if (code != 0) {
+    if (read) {
+      read->reason = !isfinite(code) ? ElectricityError::kInvalidData
+                     : code == 429 ? ElectricityError::kRateLimited
+                     : code == 401 || code == 403 || token.isEmpty()
+                         ? ElectricityError::kAuthentication
+                         : ElectricityError::kOther;
+    }
     *error = "API Code error at " + path;
     cJSON_Delete(root);
     return false;
   }
   cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "Data");
-  if (!cJSON_IsObject(data) || json_number(data, "Result", -1) != 0) {
-    *error = "business error at " + path + ": " + json_text(data, "Msg");
+  const double result = read_number(data, "Result");
+  if (!cJSON_IsObject(data) || result != 0) {
+    if (read) {
+      String message = json_text(data, "Msg");
+      message.toLowerCase();
+      const bool auth = token.isEmpty() || result == 401 || result == 403 ||
+                        message.indexOf("token") >= 0 ||
+                        message.indexOf("登录") >= 0 ||
+                        message.indexOf("令牌") >= 0;
+      read->reason = !isfinite(result) ? ElectricityError::kInvalidData
+                     : result == 429 ? ElectricityError::kRateLimited
+                     : auth ? ElectricityError::kAuthentication
+                            : ElectricityError::kOther;
+    }
+    *error = "business error at " + path;
     cJSON_Delete(root);
     return false;
   }
+  if (read) read->reason = ElectricityError::kNone;
   *root_out = root;
   *data_out = data;
   return true;
@@ -916,12 +1195,12 @@ time_t parse_http_date(const String &date) {
          minute * 60 + second;
 }
 
-time_t fetch_server_time() {
+time_t fetch_server_time(bool quick) {
   HTTPClient http;
   const char *headers[] = {"Date"};
   http.collectHeaders(headers, 1);
-  http.setConnectTimeout(8000);
-  http.setTimeout(8000);
+  http.setConnectTimeout(quick ? 3500 : 8000);
+  http.setTimeout(quick ? 3500 : 8000);
   if (!http.begin(String(kApiBase) + "/v3/XINTF/GetAreaInfo")) return 0;
   http.GET();
   const String date = http.header("Date");
@@ -929,17 +1208,18 @@ time_t fetch_server_time() {
   return parse_http_date(date);
 }
 
-bool ensure_clock(String *error) {
+bool ensure_clock(String *error, bool quick = false) {
   time_t now = time(nullptr);
   if (now > 1700000000) return true;
   configTime(0, 0, "ntp.aliyun.com", "ntp1.aliyun.com", "pool.ntp.org");
   const uint32_t started = millis();
-  while (millis() - started < 8000) {
+  while (millis() - started < (quick ? 1500UL : 8000UL)) {
     now = time(nullptr);
     if (now > 1700000000) return true;
     delay(250);
   }
-  now = fetch_server_time();
+  now = fetch_server_time(quick);
+  if (time(nullptr) > 1700000000) return true;  // SNTP won the race.
   if (now <= 1700000000) {
     *error = "unable to synchronize clock";
     return false;
@@ -967,7 +1247,7 @@ String local_datetime(time_t value) {
   return buffer;
 }
 
-bool login(String *token, String *error) {
+bool login(String *token, String *error, ReadContext *read = nullptr) {
   if (kAccountId[0] == '\0' || kPasswordMd5[0] == '\0') {
     *error = "electricity API credentials are not configured";
     return false;
@@ -983,34 +1263,87 @@ bool login(String *token, String *error) {
     cJSON *root = nullptr;
     cJSON *data = nullptr;
     if (api_get("/v3/XINTFLg/SpecialSignIn", query, "", &root, &data,
-                error)) {
+                error, read)) {
       *token = json_text(data, "access_Jwt");
       cJSON_Delete(root);
       if (token->isEmpty()) {
+        if (read) read->reason = ElectricityError::kInvalidData;
         *error = "login response has no JWT";
         return false;
       }
       return true;
     }
-    if (error->indexOf("HTTP 429") < 0 || attempt == 2) return false;
+    // Read-only operations have a shared retry budget in read_get().
+    if (read || error->indexOf("HTTP 429") < 0 || attempt == 2) return false;
     const uint32_t backoff_ms = 2500UL * (attempt + 1);
-    Serial.printf("[school-api] rate limited, retrying in %lu ms\n",
-                  static_cast<unsigned long>(backoff_ms));
     vTaskDelay(pdMS_TO_TICKS(backoff_ms));
   }
   return false;
 }
 
-bool query_locations(const LocationRequest &request,
-                     ElectricityLocationResult *output, String *error) {
-  if (WiFi.status() != WL_CONNECTED) {
+bool prepare_read(ReadContext *read, String *error) {
+  if (kAccountId[0] == '\0' || kPasswordMd5[0] == '\0') {
+    read->reason = ElectricityError::kUnconfigured;
+    *error = "electricity API credentials are not configured";
+    return false;
+  }
+  read->reason = ElectricityError::kNetwork;
+  if (!read_online()) {
     *error = "WiFi is not connected";
     return false;
   }
-  if (!ensure_clock(error)) return false;
+  if (!ensure_clock(error, true)) return false;
+  read->reused = !read_session.token.isEmpty() &&
+                 electricity_read::session_valid(
+                     millis(), read_session.issued, uint32_t(WiFi.localIP()),
+                     read_session.ip);
+  if (!read->reused) read_session.token = "";
+  read->reason = ElectricityError::kOther;
+  return true;
+}
 
-  String token;
-  if (!login(&token, error)) return false;
+bool read_get(const String &path, const String &query, cJSON **root,
+              cJSON **data, String *error, ReadContext *read) {
+  using electricity_read::Action;
+  while (read_online()) {
+    if (read_session.ip != uint32_t(WiFi.localIP())) {
+      read_session.token = "";
+      read->reused = false;
+    }
+    if (read_session.token.isEmpty()) {
+      if (read->optional) return false;
+      read->reason = ElectricityError::kOther;
+      if (login(&read_session.token, error, read)) {
+        read_session.issued = millis();
+        read_session.ip = uint32_t(WiFi.localIP());
+      }
+    }
+    if (!read_session.token.isEmpty() &&
+        api_get(path, query, read_session.token, root, data, error, read)) {
+      return true;
+    }
+    if (read->reason == ElectricityError::kAuthentication) {
+      read_session.token = "";
+    }
+    if (read->optional) return false;
+    const Action action = read->budget.next(read->reason, read->reused,
+                                            read_online(), millis());
+    if (action == Action::kStop) return false;
+    if (action == Action::kRenew) {
+      read->reused = false;
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(action == Action::kBackoff ? 2500 : 450));
+    }
+  }
+  *error = "WiFi is not connected";
+  read->reason = ElectricityError::kNetwork;
+  return false;
+}
+
+bool query_locations(const LocationRequest &request,
+                     ElectricityLocationResult *output, String *error,
+                     ReadContext *read) {
+  if (!prepare_read(read, error)) return false;
 
   String path;
   String query;
@@ -1051,7 +1384,8 @@ bool query_locations(const LocationRequest &request,
 
   cJSON *root = nullptr;
   cJSON *data = nullptr;
-  if (!api_get(path, query, token, &root, &data, error)) return false;
+  if (!read_get(path, query, &root, &data, error, read)) return false;
+  read->reason = ElectricityError::kInvalidData;
   cJSON *items = cJSON_GetObjectItemCaseSensitive(data, array_name);
   if (!cJSON_IsArray(items)) {
     *error = "location response has no option list";
@@ -1062,14 +1396,15 @@ bool query_locations(const LocationRequest &request,
   output->level = request.level;
   output->count = 0;
   const int response_count = cJSON_GetArraySize(items);
-  if (response_count <= 0) {
-    *error = "location query returned no options";
+  if (response_count <= 0 || response_count > electricity_read::kMaxOptions) {
+    *error = "location list outside size bounds";
     cJSON_Delete(root);
     return false;
   }
   output->items = allocate_location_items(
       static_cast<size_t>(response_count));
   if (output->items == nullptr) {
+    read->reason = ElectricityError::kOther;
     *error = "not enough memory for location options";
     cJSON_Delete(root);
     return false;
@@ -1079,21 +1414,28 @@ bool query_locations(const LocationRequest &request,
     if (!cJSON_IsObject(entry)) continue;
     // The official student-room page only exposes areas whose showindex is 0.
     if (request.level == ElectricityLocationLevel::kAreas &&
-        static_cast<int>(json_number(entry, "showindex", 0)) != 0) {
+        read_number(entry, "showindex", 0) != 0) {
       continue;
     }
     const String id = json_text(entry, id_name);
     const String label = json_text(entry, label_name);
-    if (id.isEmpty() || label.isEmpty()) continue;
-    ElectricityLocationItem &item = output->items[output->count++];
+    ElectricityLocationItem &item = output->items[output->count];
+    if (!electricity_read::option_fits(id.c_str(), sizeof(item.id)) ||
+        !electricity_read::option_fits(label.c_str(), sizeof(item.label))) {
+      continue;
+    }
+    if (request.level == ElectricityLocationLevel::kBuildings) {
+      const double first = read_number(entry, "ArchitectureBegin", 1);
+      const double count = read_number(entry, "ArchitectureStorys", 0);
+      if (first < INT16_MIN || first > INT16_MAX || trunc(first) != first ||
+          count < 0 || count > INT16_MAX || trunc(count) != count ||
+          first + count + 1 > INT16_MAX) continue;
+      item.floor_begin = static_cast<int16_t>(first);
+      item.floor_count = static_cast<int16_t>(count);
+    }
     strlcpy(item.id, id.c_str(), sizeof(item.id));
     strlcpy(item.label, label.c_str(), sizeof(item.label));
-    if (request.level == ElectricityLocationLevel::kBuildings) {
-      item.floor_begin = static_cast<int16_t>(
-          json_number(entry, "ArchitectureBegin", 1));
-      item.floor_count = static_cast<int16_t>(
-          json_number(entry, "ArchitectureStorys", 0));
-    }
+    ++output->count;
   }
   cJSON_Delete(root);
   if (output->count == 0) {
@@ -1108,33 +1450,47 @@ bool query_locations(const LocationRequest &request,
 cJSON *select_electric_meter(cJSON *data) {
   cJSON *meter_list = cJSON_GetObjectItemCaseSensitive(data, "meterList");
   if (!cJSON_IsArray(meter_list)) return nullptr;
-  cJSON *fallback = cJSON_GetArrayItem(meter_list, 0);
+  cJSON *selected = nullptr;
   cJSON *meter = nullptr;
   cJSON_ArrayForEach(meter, meter_list) {
     const String state = json_text(meter, "state");
-    const String type = json_text(meter, "conType");
-    if (state.indexOf("电表") >= 0 || type.indexOf("电") >= 0) return meter;
+    // Some school responses omit state and put the billing method in
+    // conType. meterType then carries the only electricity designation.
+    const String type = json_text(meter, "meterType");
+    const String usage = json_text(meter, "conType");
+    if (type.indexOf("水") >= 0 || usage.indexOf("水") >= 0 ||
+        state.indexOf("水表") >= 0) continue;
+    if (type.indexOf("电") < 0 && usage.indexOf("电") < 0 &&
+        state.indexOf("电表") < 0) continue;
+    // No meter selector exists. Never guess between two different meters
+    // or use the first entry when a room exposes only non-electric meters.
+    if (selected) return nullptr;
+    selected = meter;
   }
-  return cJSON_IsObject(fallback) ? fallback : nullptr;
+  return selected;
 }
 
 bool get_room_meter(const String &room_id, const String &token,
                     cJSON **root, cJSON **data, String *meter_id,
-                    String *style, String *error) {
-  if (!api_get("/v3/XINTF/GetRoomMeterInfo",
-               "RoomID=" + url_encode(room_id), token, root, data, error)) {
-    return false;
-  }
+                    String *style, String *error, ReadContext *read = nullptr) {
+  const String path = "/v3/XINTF/GetRoomMeterInfo";
+  const String query = "RoomID=" + url_encode(room_id);
+  const bool ok = read ? read_get(path, query, root, data, error, read)
+                       : api_get(path, query, token, root, data, error);
+  if (!ok) return false;
   cJSON *meter = select_electric_meter(*data);
   *meter_id = cJSON_IsObject(meter) ? json_text(meter, "meterId") : "";
   if (style != nullptr) {
     *style = cJSON_IsObject(meter) ? json_text(meter, "style") : "";
     if (style->isEmpty() && cJSON_IsObject(meter)) {
-      *style = String(static_cast<int>(json_number(meter, "style", -1)));
+      const double value = read_number(meter, "style", -1);
+      if (value >= 0 && value <= INT32_MAX && value == trunc(value))
+        *style = String(static_cast<int>(value));
     }
   }
   if (meter_id->isEmpty()) {
-    *error = "room has no electricity meter";
+    if (read) read->reason = ElectricityError::kMeterUnresolved;
+    *error = "room has no unique electricity meter";
     cJSON_Delete(*root);
     *root = nullptr;
     *data = nullptr;
@@ -1144,135 +1500,81 @@ bool get_room_meter(const String &room_id, const String &token,
 }
 
 bool query_electricity(const String &room_id, ElectricityData *output,
-                       String *error) {
-  if (WiFi.status() != WL_CONNECTED) {
-    *error = "WiFi is not connected";
-    return false;
-  }
-  if (!ensure_clock(error)) return false;
-
-  String token;
-  if (!login(&token, error)) return false;
+                       String *error, ReadContext *read) {
+  if (!prepare_read(read, error)) return false;
 
   cJSON *root = nullptr;
   cJSON *data = nullptr;
   String meter_id;
-  if (!get_room_meter(room_id, token, &root, &data, &meter_id, nullptr,
-                      error)) {
+  if (!get_room_meter(room_id, "", &root, &data, &meter_id, nullptr,
+                      error, read)) {
     return false;
   }
   cJSON *room_info = cJSON_GetObjectItemCaseSensitive(data, "roomInfo");
-  output->arrears_yuan = json_number(room_info, "SumOtherFee", 0);
+  output->arrears_yuan = read_number(room_info, "SumOtherFee");
   cJSON_Delete(root);
 
-  if (!api_get("/v3/XINTF/GetReserve", "MeterID=" + url_encode(meter_id),
-               token, &root, &data, error)) {
+  if (!read_get("/v3/XINTF/GetReserve", "MeterID=" + url_encode(meter_id),
+                &root, &data, error, read)) {
     return false;
   }
-  output->balance_yuan = json_number(data, "remainPower", NAN);
-  const String last_read = json_text(data, "readTime");
+  output->balance_yuan = read_number(data, "remainPower");
+  String last_read = json_text(data, "readTime");
+  if (last_read.isEmpty()) last_read = json_text(data, "LastQueryDate");
   strlcpy(output->last_read, last_read.c_str(), sizeof(output->last_read));
   cJSON_Delete(root);
+  if (!isfinite(output->balance_yuan)) {
+    read->reason = ElectricityError::kInvalidBalance;
+    *error = "invalid balance in GetReserve";
+    return false;
+  }
 
+  // The balance is authoritative now. A missing or slow historical value
+  // must neither discard it nor turn a missing day into a displayed zero.
   const time_t now = time(nullptr);
+  const String fetched = local_datetime(now);
+  strlcpy(output->fetched_at, fetched.c_str(), sizeof(output->fetched_at));
+  output->yesterday_kwh = NAN;
+  if (millis() - read->budget.started >= electricity_read::kRetryWindowMs) {
+    return true;
+  }
   const String yesterday = local_date(now - 86400);
   const String day_query = "MeterID=" + url_encode(meter_id) +
                            "&startDate=" + yesterday + "&endDate=" +
                            yesterday;
-  if (!api_get("/v3/XINTF/GetMeterDayValue", day_query, token, &root, &data,
-               error)) {
-    return false;
-  }
+  read->optional = true;
+  if (!read_get("/v3/XINTF/GetMeterDayValue", day_query, &root, &data,
+                error, read)) return true;
   cJSON *day_values = cJSON_GetObjectItemCaseSensitive(data, "DayValues");
   cJSON *day_entry = cJSON_IsArray(day_values)
                          ? cJSON_GetArrayItem(day_values, 0)
                          : nullptr;
-  output->yesterday_kwh = cJSON_IsObject(day_entry)
-                              ? json_number(day_entry, "dayValue", NAN)
-                              : NAN;
+  output->yesterday_kwh = read_number(day_entry, "dayValue");
   cJSON_Delete(root);
-
-  const String fetched = local_datetime(time(nullptr));
-  strlcpy(output->fetched_at, fetched.c_str(), sizeof(output->fetched_at));
-  return !isnan(output->balance_yuan);
+  return true;
 }
 
-String json_string_field(const String &json, const char *name) {
-  cJSON *root = cJSON_Parse(json.c_str());
-  if (root == nullptr) return "";
-  const String value = json_text(root, name);
-  cJSON_Delete(root);
-  return value;
-}
-
-String extract_order_id(const String &text) {
-  const char *markers[] = {"\\\"channelOrderNo\\\":\\\"",
-                           "&quot;channelOrderNo&quot;:&quot;",
-                           "\"channelOrderNo\":\"",
-                           "\\\"out_trade_no\\\":\\\"",
-                           "&quot;out_trade_no&quot;:&quot;",
-                           "\"out_trade_no\":\""};
-  for (const char *marker : markers) {
-    const int start = text.indexOf(marker);
-    if (start < 0) continue;
-    const int value_start = start + strlen(marker);
-    int end = value_start;
-    while (end < static_cast<int>(text.length())) {
-      const char ch = text[end];
-      if (ch == '"' || ch == '&' || ch == '\\' || ch == '<' || ch == '}') {
-        break;
-      }
-      ++end;
-    }
-    const String value = text.substring(value_start, end);
-    if (value.startsWith("A20")) return value;
+bool payment_details_match(const PaymentSession &session,
+                           const String &payload, String *error) {
+  payment_guard::OrderFields fields;
+  if (!fields.scan(payload.c_str()) ||
+      !fields.matches(session.order_id.c_str(), session.amount_cents, false)) {
+    *error = "gateway order or amount mismatch";
+    return false;
   }
-  return "";
+  return true;
 }
 
-String order_timestamp_key(const String &order_id) {
-  // AxinPay order IDs and school journal IDs use different prefixes and
-  // lengths; both are deliberately parsed as opaque strings.
-  // Their first 14 digits after the optional 'A' identify the same second.
-  int start = order_id.startsWith("A") ? 1 : 0;
-  if (order_id.length() < static_cast<unsigned>(start + 14)) return "";
-  const String key = order_id.substring(start, start + 14);
-  for (size_t i = 0; i < key.length(); ++i) {
-    if (key[i] < '0' || key[i] > '9') return "";
-  }
-  return key;
+uint32_t payment_value(cJSON *object, const char *key) {
+  const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+  if (cJSON_IsNumber(item)) return payment_guard::numeric_cents(item->valuedouble);
+  return cJSON_IsString(item) ? payment_guard::amount_cents(item->valuestring) : 0;
 }
 
-uint32_t extract_payment_amount_cents(const String &text) {
-  const char *markers[] = {"\\\"orderAmount\\\":\\\"",
-                           "&quot;orderAmount&quot;:&quot;",
-                           "\"orderAmount\":\"",
-                           "\\\"total_amount\\\":\\\"",
-                           "&quot;total_amount&quot;:&quot;",
-                           "\"total_amount\":\"",
-                           "var payAmt = '"};
-  for (const char *marker : markers) {
-    const int start = text.indexOf(marker);
-    if (start < 0) continue;
-    const int value_start = start + strlen(marker);
-    int end = value_start;
-    while (end < static_cast<int>(text.length()) &&
-           ((text[end] >= '0' && text[end] <= '9') || text[end] == '.')) {
-      ++end;
-    }
-    const double yuan = strtod(text.substring(value_start, end).c_str(), nullptr);
-    if (yuan >= 0.01 && yuan <= 100000.0) {
-      return static_cast<uint32_t>(llround(yuan * 100.0));
-    }
-  }
-  return 0;
-}
-
-void update_payment_session_details(PaymentSession *session,
-                                    const String &payload) {
-  if (session->order_id.isEmpty()) session->order_id = extract_order_id(payload);
-  const uint32_t actual_cents = extract_payment_amount_cents(payload);
-  if (actual_cents >= 1) session->amount_cents = actual_cents;
+bool matching_field(cJSON *object, const char *key, const String &expected) {
+  const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+  return !item || (cJSON_IsString(item) && item->valuestring &&
+                   expected == item->valuestring);
 }
 
 void emit_payment_status(const PaymentSession &session,
@@ -1284,6 +1586,10 @@ void emit_payment_status(const PaymentSession &session,
   }
   ElectricityPaymentStatus status{};
   status.state = state;
+  status.channel_confirmed = session.channel_confirmed ||
+                             state == ElectricityPaymentState::kCredited;
+  status.generation = session.generation;
+  strlcpy(status.room_id, session.room_id.c_str(), sizeof(status.room_id));
   status.method = session.method;
   status.amount_cents = session.amount_cents;
   status.created_at = session.created_at;
@@ -1298,8 +1604,11 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     *error = "WiFi is not connected";
     return false;
   }
-  if (request.amount_cents < 1) {
-    *error = "payment amount is below 0.01 yuan";
+  if (!payment_guard::valid_amount(request.amount_cents) ||
+      !payment_guard::valid_method(request.method) ||
+      !payment_guard::current(request.generation, payment_generation,
+                              request.room_id, selected_room_id)) {
+    *error = "invalid or cancelled payment request";
     return false;
   }
   if (!ensure_clock(error)) return false;
@@ -1321,21 +1630,35 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
                       &style, error)) {
     return false;
   }
+  const bool room_ok = matching_field(data, "RoomID", session->room_id) &&
+      matching_field(data, "roomId", session->room_id);
   session->meter_id = meter_id;
   cJSON_Delete(root);
+  if (!room_ok || !electricity_read::option_fits(meter_id.c_str(), 64) ||
+      style.isEmpty() || style == "-1" || session->meter_id != meter_id ||
+      request.generation != payment_generation) {
+    *error = "invalid room or meter response";
+    return false;
+  }
 
-  if (!api_get("/v3/XINTF/GetReserve", "MeterID=" + meter_id, token, &root,
+  if (!api_get("/v3/XINTF/GetReserve", "MeterID=" + url_encode(meter_id), token, &root,
                &data, error)) {
     return false;
   }
-  session->balance_before_yuan = json_number(data, "remainPower", NAN);
+  session->balance_before_yuan = read_number(data, "remainPower");
+  const bool meter_ok = matching_field(data, "meterId", meter_id) &&
+                        matching_field(data, "MeterID", meter_id);
   String last_read_time = json_text(data, "LastQueryDate");
   if (last_read_time.isEmpty()) last_read_time = json_text(data, "readTime");
   cJSON_Delete(root);
+  if (!meter_ok || !isfinite(session->balance_before_yuan) ||
+      last_read_time.isEmpty()) {
+    *error = "invalid meter or balance";
+    return false;
+  }
 
-  // 0X is the school's unified AxinPay gateway. The channel is deliberately
-  // selected only after this order is created, so the UI's 60-second cache is
-  // an order cache rather than a per-channel throttle.
+  // Both channels use the same school order endpoint, so the cooldown also
+  // covers a user switching channels while an earlier POST may be in flight.
   const String account_password_md5 = kPasswordMd5;
   const String sign_plain =
       "MeterID=" + meter_id + "&Money=" + String(request.amount_cents) +
@@ -1354,46 +1677,38 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
 
   String payload;
   String current_url;
-  int result_code = -1;
-  String business_code;
-  String message;
-  bool continued_previous_order = false;
-  for (uint8_t attempt = 0; attempt < 2; ++attempt) {
-    // The official web client first asks for a new order (repeatPay=true). If
-    // the school reports code 428 it repeats the exact request with
-    // repeatPay=false, which means "continue the unfinished order" rather
-    // than create a second order.
-    const String query = query_prefix +
-                         (attempt == 0 ? "true" : "false") + query_suffix;
-    if (!http_request(String(kApiBase) +
-                          "/v3/XINTFLg/SetPowerByStudentID_XL3?" + query,
-                      "POST", "{}", "application/json", token, &payload,
-                      &current_url, error)) {
-      return false;
-    }
-
-    root = cJSON_Parse(payload.c_str());
-    if (root == nullptr) {
-      *error = "school payment endpoint returned invalid JSON";
-      return false;
-    }
-    data = cJSON_GetObjectItemCaseSensitive(root, "Data");
-    result_code = static_cast<int>(json_number(data, "Result", -1));
-    business_code = json_text(data, "Code");
-    message = json_text(data, "Msg");
-    cJSON_Delete(root);
-    if (business_code != "428") break;
-    continued_previous_order = true;
-  }
-  if (business_code == "428") {
-    *error = "school refused to continue the unfinished order";
+  // The only real order submission. A timeout, invalid response or 428 may
+  // mean an order already exists. Return control to the user, never replay.
+  const String query = query_prefix + "true" + query_suffix;
+  const String order_url = String(kApiBase) +
+      "/v3/XINTFLg/SetPowerByStudentID_XL3?" + query;
+  if (!read_online() || !payment_guard::current(request.generation,
+          payment_generation, session->room_id.c_str(), selected_room_id) ||
+      sign.length() != 32 || !order_url.endsWith(sign) ||
+      query.length() != query_prefix.length() + 4 + query_suffix.length()) {
+    *error = "order cancelled or incomplete request";
     return false;
   }
-  if (continued_previous_order) {
-    Serial.println("[payment] continuing the school's unfinished order");
+  session->post_started = true;
+  payment_post_ms = millis();
+  payment_posted = true;
+  if (!http_request(order_url, "POST", "{}", "application/json", token,
+                    &payload, &current_url, error) ||
+      request.generation != payment_generation) return false;
+  root = cJSON_ParseWithOpts(payload.c_str(), nullptr, true);
+  if (!root) {
+    *error = "school payment endpoint returned invalid JSON";
+    return false;
   }
-  if (result_code != 0 || message.isEmpty()) {
-    *error = "school rejected payment order: " + message;
+  data = cJSON_GetObjectItemCaseSensitive(root, "Data");
+  const bool unfinished = read_number(data, "Code") == 428;
+  const String message = json_text(data, "Msg");
+  const bool accepted = payment_guard::can_continue(
+      read_number(root, "Code"), read_number(data, "Result"), unfinished,
+      message.c_str());
+  cJSON_Delete(root);
+  if (!accepted) {
+    *error = unfinished ? "unfinished school order" : "school order not confirmed";
     return false;
   }
 
@@ -1401,7 +1716,6 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   const int second_pipe = first_pipe < 0 ? -1 : message.indexOf('|', first_pipe + 1);
   const int third_pipe = second_pipe < 0 ? -1 : message.indexOf('|', second_pipe + 1);
   if (first_pipe < 0 || second_pipe < 0 || third_pipe < 0) {
-    if (extract_qr_text(message, current_url, &session->qr_text)) return true;
     *error = "AxinPay form is missing URL/json/signature";
     return false;
   }
@@ -1410,11 +1724,19 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   const String gateway_signature = message.substring(third_pipe + 1);
   const String gateway_body = "json=" + url_encode(gateway_json) +
                               "&signature=" + url_encode(gateway_signature);
-  session->order_id = extract_order_id(gateway_json);
-  if (continued_previous_order) {
-    const uint32_t existing_cents = extract_payment_amount_cents(gateway_json);
-    if (existing_cents >= 1) session->amount_cents = existing_cents;
+  payment_guard::OrderFields fields;
+  cJSON *gateway = cJSON_ParseWithOpts(gateway_json.c_str(), nullptr, true);
+  const bool valid_gateway = cJSON_IsObject(gateway);
+  cJSON_Delete(gateway);
+  if (!valid_gateway || gateway_url.isEmpty() || gateway_signature.isEmpty() ||
+      !fields.scan(gateway_json.c_str()) ||
+      !fields.matches(nullptr, request.amount_cents, true)) {
+    *error = "missing or inconsistent gateway order";
+    return false;
   }
+  session->order_id = fields.id;
+  if (session->order_id != fields.id || request.generation != payment_generation)
+    return false;
   if (!http_request(gateway_url, "POST", gateway_body,
                     "application/x-www-form-urlencoded", "", &payload,
                     &current_url, error, &session->cookies, true, false)) {
@@ -1424,18 +1746,21 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   // The saved and live AxinPay pages use this stable endpoint and these fixed
   // fields. We intentionally do not parse the 100+ KiB selector page; the
   // order is bound to the session cookie established by the request above.
-  const String action = "http://pay.whu.edu.cn/paycenter/payGateway_web";
+  const String action = current_url.startsWith("https://pay.whu.edu.cn/")
+      ? "https://pay.whu.edu.cn/paycenter/payGateway_web"
+      : "http://pay.whu.edu.cn/paycenter/payGateway_web";
   const String channel = request.method == ElectricityPaymentMethod::kWechat
                              ? "WxPay"
                              : "AliPay";
   String channel_body = "payChannel=" + channel +
                         "&buyer=&isAllowBill=1&valueAddedTaxType=";
-  if (!http_request(action, "POST", channel_body,
+  if (request.generation != payment_generation ||
+      !http_request(action, "POST", channel_body,
                     "application/x-www-form-urlencoded", "", &payload,
                     &current_url, error, &session->cookies)) {
     return false;
   }
-  update_payment_session_details(session, payload);
+  if (!payment_details_match(*session, payload, error)) return false;
   if (request.method == ElectricityPaymentMethod::kAlipay &&
       use_alipay_result(payload, current_url, session)) {
     if (session->channel_query_url.isEmpty()) {
@@ -1459,6 +1784,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   String next_form = find_form(payload);
   uint8_t form_hops = 0;
   while (!next_form.isEmpty() && form_hops < 3) {
+    if (request.generation != payment_generation) return false;
     const String opening_tag =
         next_form.substring(0, next_form.indexOf('>') + 1);
     String next_action = html_attribute(opening_tag, "action");
@@ -1481,7 +1807,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     if (!request_ok) {
       return false;
     }
-    update_payment_session_details(session, payload);
+    if (!payment_details_match(*session, payload, error)) return false;
     if (request.method == ElectricityPaymentMethod::kAlipay &&
         use_alipay_result(payload, current_url, session)) {
       if (session->channel_query_url.isEmpty()) {
@@ -1499,37 +1825,24 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     next_form = find_form(payload);
     ++form_hops;
   }
-  debug_payment_page(request.method == ElectricityPaymentMethod::kWechat
-                         ? "wechat-result"
-                         : "alipay-result",
-                     current_url, payload);
-
   *error = request.method == ElectricityPaymentMethod::kWechat
                ? "WeChat gateway returned no QR text"
                : "Alipay gateway returned no QR text";
   return false;
 }
 
-time_t parse_local_datetime(const String &value) {
-  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-  int parsed = sscanf(value.c_str(), "%d-%d-%d %d:%d:%d", &year, &month,
-                      &day, &hour, &minute, &second);
-  if (parsed < 5) {
-    parsed = sscanf(value.c_str(), "%d/%d/%d %d:%d:%d", &year, &month, &day,
-                    &hour, &minute, &second);
-  }
-  if (parsed < 5) return 0;
-  return static_cast<time_t>(days_from_civil(year, month, day) * 86400LL +
-                             hour * 3600 + minute * 60 + second - 8 * 3600);
-}
-
+// A school-side record must identify this exact transaction.
 bool school_order_credited(const PaymentSession &session, const String &token,
                            bool *credited, String *description,
                            String *error) {
   *credited = false;
-  const String room_id = session.room_id.isEmpty()
-                             ? String(selected_room_id)
-                             : session.room_id;
+  const String &room_id = session.room_id;
+  if (!payment_guard::current(session.generation, payment_generation,
+                              room_id.c_str(), selected_room_id) ||
+      !payment_guard::valid_order(session.order_id.c_str())) {
+    *error = "missing or stale payment identity";
+    return false;
+  }
   String meter_id = session.meter_id;
   if (meter_id.isEmpty()) {
     cJSON *meter_root = nullptr;
@@ -1554,77 +1867,32 @@ bool school_order_credited(const PaymentSession &session, const String &token,
     return false;
   }
   cJSON *orders = cJSON_GetObjectItemCaseSensitive(data, "orderInfoList");
-  if (cJSON_IsArray(orders)) {
-    cJSON *order = nullptr;
-    cJSON_ArrayForEach(order, orders) {
-      const String order_id = json_text(order, "orderId");
-      const String order_journal = json_text(order, "orderTranJnl");
-      const String order_flag = json_text(order, "orderFlag");
-      const String order_time = json_text(order, "orderTime");
-      const String order_state = json_text(order, "orderState");
-      const bool unsuccessful = order_state.indexOf("失败") >= 0 ||
-                                order_state.indexOf("未支付") >= 0 ||
-                                order_state.indexOf("待支付") >= 0 ||
-                                order_state.indexOf("取消") >= 0 ||
-                                order_state.indexOf("关闭") >= 0;
-      if (unsuccessful) continue;
-      const uint32_t cents = static_cast<uint32_t>(
-          llround(json_number(order, "orderMoney", -1) * 100.0));
-      const bool exact_match =
-          !session.order_id.isEmpty() &&
-          (order_id == session.order_id ||
-           order_journal == session.order_id ||
-           order_flag == session.order_id ||
-           order_id.indexOf(session.order_id) >= 0 ||
-           order_journal.indexOf(session.order_id) >= 0 ||
-           (!order_timestamp_key(session.order_id).isEmpty() &&
-            (order_timestamp_key(order_id) ==
-                 order_timestamp_key(session.order_id) ||
-             order_timestamp_key(order_journal) ==
-                 order_timestamp_key(session.order_id))));
-      if (cents == session.amount_cents) {
-        const time_t recorded = parse_local_datetime(order_time);
-        Serial.printf(
-            "[payment-school] candidate id=%s journal=%s cents=%lu time=%s "
-            "state=%s parsed=%lld exact=%d\n",
-            order_id.c_str(), order_journal.c_str(),
-            static_cast<unsigned long>(cents), order_time.c_str(),
-            order_state.c_str(), static_cast<long long>(recorded),
-            exact_match);
-      }
-      if (!exact_match || cents != session.amount_cents) continue;
-      *credited = true;
-      *description = order_state.isEmpty() ? "school payment record found"
-                                            : order_state;
-      break;
-    }
+  if (!cJSON_IsArray(orders)) {
+    cJSON_Delete(root);
+    *error = "missing school order list";
+    return false;
+  }
+  cJSON *order = nullptr;
+  cJSON_ArrayForEach(order, orders) {
+    if (!matching_field(order, "roomId", room_id) ||
+        !matching_field(order, "RoomID", room_id) ||
+        !matching_field(order, "meterId", meter_id) ||
+        !matching_field(order, "MeterID", meter_id)) continue;
+    const String order_state = json_text(order, "orderState");
+    if (!payment_guard::credited(session.order_id.c_str(), session.amount_cents,
+            json_text(order, "orderId").c_str(),
+            json_text(order, "orderTranJnl").c_str(),
+            json_text(order, "orderFlag").c_str(),
+            payment_value(order, "orderMoney"), order_state.c_str())) continue;
+    *credited = true;
+    *description = order_state;
+    break;
   }
   cJSON_Delete(root);
   return true;
 }
 
-enum class ChannelPollResult : uint8_t { kPending, kPaid, kExpired, kError };
-
-uint32_t observation_hash(const String &value) {
-  uint32_t hash = 2166136261UL;
-  for (size_t i = 0; i < value.length(); ++i) {
-    hash ^= static_cast<uint8_t>(value[i]);
-    hash *= 16777619UL;
-  }
-  return hash;
-}
-
-bool should_log_channel_observation(PaymentSession *session,
-                                    const String &payload) {
-  const uint32_t hash = observation_hash(payload);
-  if (session->channel_observation_seen &&
-      session->channel_observation_hash == hash) {
-    return false;
-  }
-  session->channel_observation_seen = true;
-  session->channel_observation_hash = hash;
-  return true;
-}
+using ChannelPollResult = payment_guard::Channel;
 
 ChannelPollResult poll_channel(PaymentSession *session, String *message) {
   if (session->channel_query_url.isEmpty()) {
@@ -1652,115 +1920,69 @@ ChannelPollResult poll_channel(PaymentSession *session, String *message) {
     *message = error;
     return ChannelPollResult::kError;
   }
+  if (http_status != 200 ||
+      !payment_details_match(*session, payload, message)) {
+    *message = "channel status does not match payment";
+    return ChannelPollResult::kError;
+  }
   if (wechat) {
-    cJSON *root = cJSON_Parse(payload.c_str());
-    if (root == nullptr) {
-      if (should_log_channel_observation(session, payload)) {
-        size_t sent_cookies = 0;
-        cookie_header_for_url(session->cookies, session->channel_query_url,
-                              &sent_cookies);
-        Serial.printf(
-            "[payment-channel] wechat http=%d bytes=%u cookies=%u jar=%u "
-            "response=empty-or-non-json\n",
-            http_status, static_cast<unsigned>(payload.length()),
-            static_cast<unsigned>(sent_cookies),
-            static_cast<unsigned>(session->cookies.size()));
-      }
-      return ChannelPollResult::kPending;
+    if (payload.isEmpty()) return ChannelPollResult::kPending;
+    cJSON *root = cJSON_ParseWithOpts(payload.c_str(), nullptr, true);
+    if (!cJSON_IsObject(root)) {
+      cJSON_Delete(root);
+      return ChannelPollResult::kError;
     }
     const String signed_json = json_text(root, "json");
-    const String gateway_url = json_text(root, "url");
     cJSON_Delete(root);
-    if (signed_json.isEmpty()) {
-      if (should_log_channel_observation(session, payload)) {
-        Serial.printf("[payment-channel] wechat bytes=%u signed-json=missing\n",
-                      static_cast<unsigned>(payload.length()));
-      }
-      return ChannelPollResult::kPending;
+    if (signed_json.isEmpty()) return ChannelPollResult::kPending;
+    cJSON *transaction = cJSON_ParseWithOpts(signed_json.c_str(), nullptr, true);
+    if (!cJSON_IsObject(transaction)) {
+      cJSON_Delete(transaction);
+      return ChannelPollResult::kError;
     }
-    cJSON *transaction = cJSON_Parse(signed_json.c_str());
-    if (transaction == nullptr) {
-      if (should_log_channel_observation(session, payload)) {
-        Serial.printf("[payment-channel] wechat bytes=%u signed-json=invalid\n",
-                      static_cast<unsigned>(payload.length()));
-      }
-      return ChannelPollResult::kPending;
-    }
-    const String response_code = json_text(transaction, "resp_code");
-    const String transaction_status = json_text(transaction, "transStatus");
-    const String transaction_message = json_text(transaction, "transMsg");
+    const String code = json_text(transaction, "resp_code");
+    const String status = json_text(transaction, "transStatus");
     cJSON_Delete(transaction);
-    if (should_log_channel_observation(session, payload)) {
-      Serial.printf(
-          "[payment-channel] wechat bytes=%u resp=%s trans=%s return=%u\n",
-          static_cast<unsigned>(payload.length()), response_code.c_str(),
-          transaction_status.c_str(), gateway_url.isEmpty() ? 0U : 1U);
-    }
-    if (response_code == "00" && transaction_status == "00") {
-      *message = transaction_message.isEmpty() ? "success" : transaction_message;
-      return ChannelPollResult::kPaid;
-    }
-    return ChannelPollResult::kPending;
+    return payment_guard::wechat_state(code.c_str(), status.c_str());
   }
 
   String qr_status;
   String alipay_qr_status;
   String status;
   String barcode_status;
-  String redirect_url;
-  cJSON *root = cJSON_Parse(payload.c_str());
-  if (root != nullptr) {
+  cJSON *root = cJSON_ParseWithOpts(payload.c_str(), nullptr, true);
+  if (!cJSON_IsObject(root)) {
+    cJSON_Delete(root);
+    *message = "invalid Alipay status";
+    return ChannelPollResult::kError;
+  }
+  {
     cJSON *alipay_status_item =
         cJSON_GetObjectItemCaseSensitive(root, "qrStatus");
     if (cJSON_IsString(alipay_status_item) &&
         alipay_status_item->valuestring != nullptr) {
       alipay_qr_status = alipay_status_item->valuestring;
-    } else if (cJSON_IsNumber(alipay_status_item)) {
+    } else if (cJSON_IsNumber(alipay_status_item) &&
+               alipay_status_item->valuedouble == alipay_status_item->valueint) {
       alipay_qr_status = String(alipay_status_item->valueint);
     }
     qr_status = json_text(root, "qrCodeStatus");
-    status = json_text(root, "status");
+    status = json_text(root, "tradeStatus");
+    if (status.isEmpty()) status = json_text(root, "trade_status");
+    if (status.isEmpty()) status = json_text(root, "status");
     barcode_status = json_text(root, "barcodeStatus");
-    redirect_url = json_text(root, "redirectUrl");
     cJSON_Delete(root);
   }
-  String normalized = payload;
-  normalized.toUpperCase();
-  String qr_status_upper = qr_status;
-  String status_upper = status;
-  String barcode_status_upper = barcode_status;
-  String redirect_upper = redirect_url;
-  qr_status_upper.toUpperCase();
-  status_upper.toUpperCase();
-  barcode_status_upper.toUpperCase();
-  redirect_upper.toUpperCase();
-  if (should_log_channel_observation(session, payload)) {
-    const char *redirect_kind = redirect_upper.indexOf("CASHIERRETURN.HTM") >= 0
-                                    ? "success-return"
-                                : redirect_upper.indexOf("ERROR") >= 0
-                                    ? "error"
-                                    : redirect_url.isEmpty() ? "none" : "other";
-    Serial.printf(
-        "[payment-channel] alipay http=%d bytes=%u qrStatus=%s qr=%s "
-        "status=%s barcode=%s redirect=%s\n",
-        http_status, static_cast<unsigned>(payload.length()),
-        alipay_qr_status.c_str(), qr_status.c_str(), status.c_str(),
-        barcode_status.c_str(), redirect_kind);
-  }
-  if (alipay_qr_status == "0" ||
-      normalized.indexOf("TRADE_SUCCESS") >= 0 ||
-      qr_status_upper == "SUCCESS" || status_upper == "SUCCESS" ||
-      barcode_status_upper == "CONFIRMED" ||
-      redirect_upper.indexOf("CASHIERRETURN.HTM") >= 0) {
+  qr_status.toUpperCase();
+  status.toUpperCase();
+  barcode_status.toUpperCase();
+  const ChannelPollResult state = payment_guard::alipay_state(
+      alipay_qr_status.c_str(), qr_status.c_str(), status.c_str(), barcode_status.c_str());
+  if (state == ChannelPollResult::kPaid) {
     *message = "Alipay confirmed payment";
     return ChannelPollResult::kPaid;
   }
-  if (payload.indexOf("二维码已经过期") >= 0 ||
-      normalized.indexOf("EXPIRED") >= 0 ||
-      qr_status_upper == "EXPIRED" || qr_status_upper == "CLOSED" ||
-      barcode_status_upper == "TIMEOUT" ||
-      normalized.indexOf("PAYORDER_NOT_EXIST") >= 0 ||
-      normalized.indexOf("ERRORCODE=") >= 0) {
+  if (state == ChannelPollResult::kExpired) {
     *message = "payment QR expired";
     return ChannelPollResult::kExpired;
   }
@@ -1793,9 +2015,6 @@ uint32_t error_backoff(uint8_t consecutive_errors, uint32_t maximum_ms) {
 }
 
 bool wait_for_payment_channel(PaymentSession *session) {
-  Serial.printf("[payment-state] channel-only order=%s cents=%lu\n",
-                session->order_id.c_str(),
-                static_cast<unsigned long>(session->amount_cents));
   const uint32_t phase_started = millis();
   uint32_t next_poll_at = phase_started;
   uint8_t consecutive_errors = 0;
@@ -1804,7 +2023,9 @@ bool wait_for_payment_channel(PaymentSession *session) {
     const uint32_t now_ms = millis();
     const uint32_t elapsed = now_ms - phase_started;
     if (elapsed >= kChannelLifetimeMs) {
-      emit_payment_status(*session, ElectricityPaymentState::kExpired,
+      // Losing contact is not proof of expiry. The user may have paid
+      // from a phone while the panel was offline. Preserve the exact ID.
+      emit_payment_status(*session, ElectricityPaymentState::kVerificationPaused,
                           "payment channel confirmation timed out");
       return false;
     }
@@ -1816,12 +2037,11 @@ bool wait_for_payment_channel(PaymentSession *session) {
 
     String message;
     const ChannelPollResult result = poll_channel(session, &message);
+    if (session->generation != payment_generation) return false;
     if (result == ChannelPollResult::kPaid) {
-      Serial.printf("[payment-state] channel-paid order=%s\n",
-                    session->order_id.c_str());
+      session->channel_confirmed = true;
       emit_payment_status(*session, ElectricityPaymentState::kChannelPaid,
                           "payment channel confirmed; waiting for school credit");
-      session->channel_confirmed = true;
       return true;
     }
     if (result == ChannelPollResult::kExpired) {
@@ -1852,8 +2072,6 @@ bool wait_for_payment_channel(PaymentSession *session) {
 }
 
 bool confirm_school_credit(PaymentSession *session, bool one_shot) {
-  Serial.printf("[payment-state] school-only order=%s one-shot=%u\n",
-                session->order_id.c_str(), one_shot ? 1U : 0U);
   const uint32_t phase_started = millis();
   uint32_t next_poll_at = phase_started;
   uint8_t consecutive_errors = 0;
@@ -1871,8 +2089,6 @@ bool confirm_school_credit(PaymentSession *session, bool one_shot) {
       return false;
     }
     if (!one_shot && elapsed >= kSchoolConfirmationLifetimeMs) {
-      Serial.printf("[payment-state] school-confirmation-paused order=%s\n",
-                    session->order_id.c_str());
       emit_payment_status(*session,
                           ElectricityPaymentState::kConfirmationPaused,
                           "automatic school confirmation paused after 30 minutes");
@@ -1909,8 +2125,6 @@ bool confirm_school_credit(PaymentSession *session, bool one_shot) {
     const bool query_ok = school_order_credited(
         *session, token, &credited, &description, &error);
     if (query_ok && credited) {
-      Serial.printf("[payment-state] school-credited order=%s state=%s\n",
-                    session->order_id.c_str(), description.c_str());
       emit_payment_status(*session, ElectricityPaymentState::kCredited,
                           description);
       return true;
@@ -1968,44 +2182,58 @@ void monitor_payment(PaymentSession *session, bool recovery_only,
   confirm_school_credit(session, one_shot);
 }
 
-void fetch_task(void *) {
+// vTaskDelete(nullptr) does not unwind the C++ stack. Let each worker return
+// normally first so strings, cookie jars and request buffers are released.
+void run_fetch() {
   ElectricityResult result{};
   String error;
+  ReadContext read;
   // electricity_start_fetch() claims the school API before this task is
   // created. This closes the small race where channel confirmation could
   // otherwise acquire it between the UI click and this task starting.
-  result.success =
-      query_electricity(String(selected_room_id), &result.data, &error);
+  result.success = query_electricity(String(selected_room_id), &result.data,
+                                     &error, &read);
   unlock_school_api();
   if (!result.success) {
+    result.reason = read.reason;
     strlcpy(result.error, error.c_str(), sizeof(result.error));
   }
   xQueueOverwrite(result_queue, &result);
+}
+
+void fetch_task(void *) {
+  run_fetch();
   fetch_running = false;
   vTaskDelete(nullptr);
 }
 
-void location_task(void *parameter) {
+void run_location(void *parameter) {
   const LocationRequest request = *static_cast<LocationRequest *>(parameter);
   delete static_cast<LocationRequest *>(parameter);
-  auto *result = new ElectricityLocationResult{};
+  auto *result = request.result;
   result->level = request.level;
   String error;
-  result->success = query_locations(request, result, &error);
+  ReadContext read;
+  result->success = query_locations(request, result, &error, &read);
   unlock_school_api();
   if (!result->success) {
+    result->reason = read.reason;
     strlcpy(result->error, error.c_str(), sizeof(result->error));
   }
-  // Make the next cascade step startable before publishing this result to
-  // the UI task.
-  location_running = false;
-  if (xQueueOverwrite(location_result_queue, &result) != pdTRUE) {
+  if (xQueueSend(location_result_queue, &result, 0) != pdTRUE) {
     release_location_result(result);
   }
+}
+
+void location_task(void *parameter) {
+  run_location(parameter);
+  // Only expose the result once the next cascade step is startable. The UI
+  // cannot launch a new request while this worker is still publishing.
+  location_running = false;
   vTaskDelete(nullptr);
 }
 
-void payment_task(void *parameter) {
+void run_payment(void *parameter) {
   const PaymentRequest request = *static_cast<PaymentRequest *>(parameter);
   delete static_cast<PaymentRequest *>(parameter);
   PaymentSession session{};
@@ -2021,29 +2249,56 @@ void payment_task(void *parameter) {
   if (request.recovery_only) {
     payment_phase = PaymentPhase::kConfirmingSchool;
     lock_school_api();
-    monitor_payment(&session, true, request.one_shot);
+    String error;
+    if (session.generation == payment_generation &&
+        (!ensure_clock(&error) || session.created_at > uint64_t(time(nullptr)) + 300)) {
+      emit_payment_status(session,
+          session.channel_confirmed ? ElectricityPaymentState::kConfirmationPaused
+                                    : ElectricityPaymentState::kVerificationPaused,
+          "clock unavailable for order verification");
+    } else if (session.generation == payment_generation) {
+      monitor_payment(&session, true, request.one_shot);
+    }
     unlock_school_api();
-    payment_phase = PaymentPhase::kIdle;
-    payment_running = false;
-    vTaskDelete(nullptr);
     return;
   }
 
   ElectricityPaymentResult result{};
+  result.generation = request.generation;
+  strlcpy(result.room_id, request.room_id, sizeof(result.room_id));
   result.method = request.method;
   result.amount_cents = request.amount_cents;
   String error;
   lock_school_api();
-  result.success = request_payment_qr(request, &session, &error);
+  result.success = request.generation == payment_generation &&
+                   request_payment_qr(request, &session, &error);
   unlock_school_api();
   if (result.success) {
-    result.amount_cents = session.amount_cents;
-    result.created_at = session.created_at;
-    result.balance_before_yuan = session.balance_before_yuan;
-    strlcpy(result.qr_text, session.qr_text.c_str(), sizeof(result.qr_text));
+    session.channel_query_url = absolute_url(session.channel_referer,
+                                             session.channel_query_url);
+  }
+  if (result.success &&
+      (!payment_guard::valid_order(session.order_id.c_str()) ||
+       !payment_guard::valid_qr(request.method, session.qr_text.c_str()) ||
+       session.channel_query_url.isEmpty() ||
+       !payment_status_origin(session.channel_query_url, session.channel_referer) ||
+       session.amount_cents != request.amount_cents ||
+       session.room_id != request.room_id)) {
+    result.success = false;
+    error = "unverified order, amount or channel";
+  }
+  result.created_at = session.created_at;
+  result.balance_before_yuan = session.balance_before_yuan;
+  if (payment_guard::valid_order(session.order_id.c_str())) {
     strlcpy(result.order_id, session.order_id.c_str(), sizeof(result.order_id));
+  }
+  if (result.success) {
+    strlcpy(result.qr_text, session.qr_text.c_str(), sizeof(result.qr_text));
   } else {
-    strlcpy(result.error, error.c_str(), sizeof(result.error));
+    result.order_uncertain = session.post_started;
+    strlcpy(result.error, result.order_uncertain
+            ? "order status unknown; verify before paying again"
+            : "could not prepare order", sizeof(result.error));
   }
   if (request.generation == payment_generation) {
     xQueueOverwrite(payment_result_queue, &result);
@@ -2065,9 +2320,21 @@ void payment_task(void *parameter) {
       unlock_school_api();
     }
   }
+}
+
+void payment_task(void *parameter) {
+  run_payment(parameter);
   payment_phase = PaymentPhase::kIdle;
   payment_running = false;
   vTaskDelete(nullptr);
+}
+
+bool payment_handoff_pending() {
+  if (payment_result_pending) return true;
+  ElectricityPaymentStatus queued{};
+  return payment_status_queue &&
+         xQueuePeek(payment_status_queue, &queued, 0) == pdTRUE &&
+         queued.generation == payment_generation;
 }
 
 }  // namespace
@@ -2097,11 +2364,11 @@ void electricity_client_begin() {
 
 bool electricity_can_change_room() {
   return !fetch_running && !location_running && !payment_running &&
-         payment_phase == PaymentPhase::kIdle;
+         payment_phase == PaymentPhase::kIdle && !payment_handoff_pending();
 }
 
 bool electricity_set_room_id(const char *room_id) {
-  if (room_id == nullptr || *room_id == '\0' ||
+  if (!electricity_read::option_fits(room_id, sizeof(selected_room_id)) ||
       !electricity_can_change_room()) {
     return false;
   }
@@ -2115,16 +2382,23 @@ bool electricity_start_location_query(ElectricityLocationLevel level,
   if (location_running || fetch_running || payment_running ||
       payment_phase != PaymentPhase::kIdle ||
       location_result_queue == nullptr || school_api_mutex == nullptr ||
-      WiFi.status() != WL_CONNECTED) {
+      !read_online()) {
     return false;
   }
   if ((level == ElectricityLocationLevel::kBuildings ||
        level == ElectricityLocationLevel::kRooms) &&
-      (parent_id == nullptr || *parent_id == '\0')) {
+      !electricity_read::option_fits(parent_id,
+                                     sizeof(LocationRequest::parent_id))) {
     return false;
   }
   if (xSemaphoreTake(school_api_mutex, 0) != pdTRUE) return false;
-  auto *request = new LocationRequest{};
+  auto *request = new (std::nothrow) LocationRequest{};
+  if (request) request->result = new (std::nothrow) ElectricityLocationResult{};
+  if (!request || !request->result) {
+    delete request;
+    unlock_school_api();
+    return false;
+  }
   request->level = level;
   request->floor = floor;
   strlcpy(request->parent_id, parent_id == nullptr ? "" : parent_id,
@@ -2134,6 +2408,7 @@ bool electricity_start_location_query(ElectricityLocationLevel level,
   if (xTaskCreatePinnedToCore(location_task, "room_options", 16384, request, 1,
                               nullptr, 0) != pdPASS) {
     location_running = false;
+    delete request->result;
     delete request;
     unlock_school_api();
     return false;
@@ -2144,7 +2419,7 @@ bool electricity_start_location_query(ElectricityLocationLevel level,
 bool electricity_is_location_querying() { return location_running; }
 
 bool electricity_take_location_result(ElectricityLocationResult **result) {
-  if (result == nullptr) return false;
+  if (result == nullptr || location_running) return false;
   return location_result_queue != nullptr &&
          xQueueReceive(location_result_queue, result, 0) == pdTRUE;
 }
@@ -2156,7 +2431,7 @@ void electricity_release_location_result(ElectricityLocationResult *result) {
 bool electricity_start_fetch() {
   if (fetch_running || location_running || !payment_phase_allows_fetch() ||
       result_queue == nullptr || school_api_mutex == nullptr ||
-      WiFi.status() != WL_CONNECTED) {
+      selected_room_id[0] == '\0' || !read_online()) {
     return false;
   }
   // Claim synchronously. During QR waiting this normally succeeds at once;
@@ -2179,125 +2454,122 @@ bool electricity_is_fetching() { return fetch_running; }
 
 bool electricity_can_start_fetch() {
   return !fetch_running && !location_running && payment_phase_allows_fetch() &&
-         WiFi.status() == WL_CONNECTED;
+         selected_room_id[0] != '\0' && read_online();
 }
 
 bool electricity_take_result(ElectricityResult *result) {
-  return result_queue != nullptr && xQueueReceive(result_queue, result, 0) == pdTRUE;
+  return !fetch_running && result && result_queue &&
+         xQueueReceive(result_queue, result, 0) == pdTRUE;
 }
 
-bool electricity_start_payment(ElectricityPaymentMethod method,
-                               uint32_t amount_cents) {
-  if (payment_running || fetch_running || location_running ||
-      payment_result_queue == nullptr || amount_cents < 1 ||
-      WiFi.status() != WL_CONNECTED) {
+uint32_t electricity_payment_cooldown_seconds() {
+  if (!payment_posted) return 0;
+  const uint32_t remaining =
+      payment_guard::cooldown_seconds(millis(), payment_post_ms.load());
+  if (!remaining && !payment_running) payment_posted = false;
+  return remaining;
+}
+
+namespace {
+// Single UI producer. The previous worker must be done and its final status
+// consumed (or explicitly cancelled) before another task may take ownership.
+bool launch_payment(ElectricityPaymentMethod method, uint32_t amount_cents,
+                    uint64_t created_at, const char *order_id,
+                    const char *room_id, float balance_before_yuan,
+                    bool recovery, bool one_shot, bool channel_confirmed) {
+  if (!payment_guard::valid_method(method) ||
+      !payment_guard::valid_amount(amount_cents) ||
+      !electricity_read::option_fits(room_id, sizeof(selected_room_id)) ||
+      strcmp(room_id, selected_room_id) != 0 ||
+      !electricity_can_change_room() || !payment_status_queue ||
+      !payment_result_queue || !school_api_mutex || !read_online()) return false;
+  if (recovery) {
+    if (!payment_guard::valid_order(order_id) || created_at <= 1700000000ULL ||
+        (!channel_confirmed && !one_shot)) return false;
+  } else if (electricity_payment_cooldown_seconds()) {
     return false;
   }
-  const uint32_t generation = ++payment_generation;
-  auto *request = new PaymentRequest{};
+  auto *request = new (std::nothrow) PaymentRequest{};
+  if (!request) return false;
+  uint32_t generation = payment_generation.load() + 1;
+  if (!generation) generation = 1;
+  payment_generation = generation;
   request->method = method;
   request->amount_cents = amount_cents;
   request->generation = generation;
-  request->recovery_only = false;
-  request->one_shot = false;
-  request->channel_confirmed = false;
-  strlcpy(request->room_id, selected_room_id, sizeof(request->room_id));
+  request->recovery_only = recovery;
+  request->one_shot = one_shot;
+  request->channel_confirmed = channel_confirmed;
+  request->created_at = created_at;
+  request->balance_before_yuan = balance_before_yuan;
+  strlcpy(request->room_id, room_id, sizeof(request->room_id));
+  if (recovery) strlcpy(request->order_id, order_id, sizeof(request->order_id));
   xQueueReset(payment_result_queue);
-  if (payment_status_queue != nullptr) xQueueReset(payment_status_queue);
+  xQueueReset(payment_status_queue);
+  payment_result_pending = !recovery;
   payment_running = true;
-  payment_phase = PaymentPhase::kCreatingOrder;
+  payment_phase = recovery ? PaymentPhase::kConfirmingSchool
+                           : PaymentPhase::kCreatingOrder;
   if (xTaskCreatePinnedToCore(payment_task, "electricity_pay", 24576, request,
                               1, nullptr, 0) != pdPASS) {
-    payment_running = false;
+    payment_result_pending = false;
     payment_phase = PaymentPhase::kIdle;
+    payment_running = false;
     delete request;
     return false;
   }
   return true;
+}
+}  // namespace
+
+bool electricity_start_payment(ElectricityPaymentMethod method,
+                               uint32_t amount_cents) {
+  return launch_payment(method, amount_cents, 0, nullptr, selected_room_id,
+                        NAN, false, false, false);
 }
 
 bool electricity_is_payment_running() { return payment_running; }
 
 bool electricity_take_payment_result(ElectricityPaymentResult *result) {
-  return payment_result_queue != nullptr &&
-         xQueueReceive(payment_result_queue, result, 0) == pdTRUE;
+  if (!result || !payment_result_pending || !payment_result_queue ||
+      xQueueReceive(payment_result_queue, result, 0) != pdTRUE) return false;
+  if (!payment_guard::current(result->generation, payment_generation,
+                              result->room_id, selected_room_id)) return false;
+  payment_result_pending = false;
+  return true;
 }
 
 bool electricity_take_payment_status(ElectricityPaymentStatus *status) {
-  return payment_status_queue != nullptr &&
-         xQueueReceive(payment_status_queue, status, 0) == pdTRUE;
+  if (!status || payment_result_pending || !payment_status_queue ||
+      xQueueReceive(payment_status_queue, status, 0) != pdTRUE) return false;
+  return payment_guard::current(status->generation, payment_generation,
+                                status->room_id, selected_room_id);
 }
 
-void electricity_cancel_payment_monitor() { ++payment_generation; }
+void electricity_cancel_payment_monitor() {
+  // A queue reset alone cannot stop a worker already publishing. Invalidate
+  // its generation before draining; the receiver also checks that generation.
+  payment_generation = payment_generation.load() + 1;
+  payment_result_pending = false;
+  if (payment_result_queue) xQueueReset(payment_result_queue);
+  if (payment_status_queue) xQueueReset(payment_status_queue);
+}
 
 bool electricity_start_payment_recovery(ElectricityPaymentMethod method,
                                         uint32_t amount_cents,
                                         uint64_t created_at,
                                         const char *order_id,
+                                        const char *room_id,
                                         float balance_before_yuan,
                                         bool one_shot) {
-  if (payment_running || fetch_running || location_running ||
-      payment_status_queue == nullptr || amount_cents < 1 ||
-      created_at == 0 || order_id == nullptr || *order_id == '\0' ||
-      WiFi.status() != WL_CONNECTED) {
-    return false;
-  }
-  const uint32_t generation = ++payment_generation;
-  auto *request = new PaymentRequest{};
-  request->method = method;
-  request->amount_cents = amount_cents;
-  request->generation = generation;
-  request->recovery_only = true;
-  request->one_shot = one_shot;
-  request->channel_confirmed = true;
-  request->created_at = created_at;
-  request->balance_before_yuan = balance_before_yuan;
-  strlcpy(request->room_id, selected_room_id, sizeof(request->room_id));
-  strlcpy(request->order_id, order_id == nullptr ? "" : order_id,
-          sizeof(request->order_id));
-  xQueueReset(payment_status_queue);
-  payment_running = true;
-  payment_phase = PaymentPhase::kConfirmingSchool;
-  if (xTaskCreatePinnedToCore(payment_task, "electricity_recover", 24576,
-                              request, 1, nullptr, 0) != pdPASS) {
-    payment_running = false;
-    payment_phase = PaymentPhase::kIdle;
-    delete request;
-    return false;
-  }
-  return true;
+  return launch_payment(method, amount_cents, created_at, order_id, room_id,
+                        balance_before_yuan, true, one_shot, true);
 }
 
 bool electricity_start_interrupted_payment_verification(
     ElectricityPaymentMethod method, uint32_t amount_cents,
-    uint64_t created_at, const char *order_id, float balance_before_yuan) {
-  if (payment_running || fetch_running || location_running ||
-      payment_status_queue == nullptr || amount_cents < 1 ||
-      created_at == 0 || order_id == nullptr || *order_id == '\0' ||
-      WiFi.status() != WL_CONNECTED) {
-    return false;
-  }
-  const uint32_t generation = ++payment_generation;
-  auto *request = new PaymentRequest{};
-  request->method = method;
-  request->amount_cents = amount_cents;
-  request->generation = generation;
-  request->recovery_only = true;
-  request->one_shot = true;
-  request->channel_confirmed = false;
-  request->created_at = created_at;
-  request->balance_before_yuan = balance_before_yuan;
-  strlcpy(request->room_id, selected_room_id, sizeof(request->room_id));
-  strlcpy(request->order_id, order_id, sizeof(request->order_id));
-  xQueueReset(payment_status_queue);
-  payment_running = true;
-  payment_phase = PaymentPhase::kConfirmingSchool;
-  if (xTaskCreatePinnedToCore(payment_task, "electricity_verify", 24576,
-                              request, 1, nullptr, 0) != pdPASS) {
-    payment_running = false;
-    payment_phase = PaymentPhase::kIdle;
-    delete request;
-    return false;
-  }
-  return true;
+    uint64_t created_at, const char *order_id, const char *room_id,
+    float balance_before_yuan) {
+  return launch_payment(method, amount_cents, created_at, order_id, room_id,
+                        balance_before_yuan, true, true, false);
 }

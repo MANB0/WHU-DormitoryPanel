@@ -3,6 +3,8 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
 #include <ir_Coolix.h>
 #include <ir_Midea.h>
 #include <lvgl.h>
@@ -10,8 +12,12 @@
 #include <math.h>
 
 #include "electricity_client.h"
+#include "panel_records.h"
+#include "refresh_plan.h"
+#include "room_lists.h"
 #include "silent_serial.h"
 #include "touch_panel.h"
+#include "wifi_recovery.h"
 
 LV_FONT_DECLARE(ui_font_cn_16);
 
@@ -22,8 +28,6 @@ constexpr uint16_t kScreenHeight = 480;
 constexpr uint8_t kBacklightPin = 38;
 constexpr uint8_t kIrTransmitPin = 43;
 constexpr uint8_t kMaxNetworks = 20;
-constexpr uint32_t kConnectTimeoutMs = 20000;
-constexpr uint32_t kElectricityRefreshIntervalMs = 30UL * 60UL * 1000UL;
 constexpr uint32_t kPaymentQrLifetimeSeconds = 30UL * 60UL;
 
 // Unified dark theme. Keep surfaces slightly blue instead of pure black so
@@ -77,10 +81,12 @@ lv_obj_t *wifi_status_panel = nullptr;
 lv_obj_t *wifi_status_label = nullptr;
 lv_obj_t *home_balance_value = nullptr;
 lv_obj_t *home_usage_value = nullptr;
+lv_obj_t *home_power_hint = nullptr;
+lv_obj_t *balance_status_label = nullptr;
 lv_obj_t *electricity_balance_value = nullptr;
 lv_obj_t *electricity_usage_value = nullptr;
 lv_obj_t *electricity_arrears_value = nullptr;
-lv_obj_t *electricity_meter_label = nullptr;
+lv_obj_t *electricity_refresh_time_label = nullptr;
 lv_obj_t *electricity_refresh_button = nullptr;
 lv_obj_t *payment_amount_input = nullptr;
 lv_obj_t *payment_keyboard = nullptr;
@@ -91,7 +97,6 @@ lv_obj_t *payment_qr_overlay = nullptr;
 lv_obj_t *payment_qr_object = nullptr;
 lv_obj_t *payment_qr_title = nullptr;
 lv_obj_t *payment_qr_hint = nullptr;
-lv_obj_t *payment_qr_result = nullptr;
 lv_obj_t *payment_form_view = nullptr;
 lv_obj_t *payment_order_view = nullptr;
 lv_obj_t *payment_order_title = nullptr;
@@ -102,6 +107,8 @@ lv_obj_t *payment_view_qr_button = nullptr;
 lv_obj_t *payment_new_order_button = nullptr;
 lv_obj_t *payment_confirm_overlay = nullptr;
 lv_obj_t *payment_confirm_text = nullptr;
+lv_obj_t *payment_confirm_title = nullptr;
+lv_obj_t *payment_confirm_button = nullptr;
 lv_obj_t *main_aircon_status_label = nullptr;
 lv_obj_t *main_aircon_on_button = nullptr;
 lv_obj_t *main_aircon_off_button = nullptr;
@@ -144,6 +151,8 @@ AirconMode aircon_mode = AirconMode::kCool;
 bool aircon_power = false;
 uint8_t aircon_temperature = 26;
 bool aircon_pairing_test_sent = false;
+bool temperature_pending = false;
+uint32_t temperature_changed_at = 0;
 
 IRMideaAC midea_aircon(kIrTransmitPin);
 IRCoolixAC coolix_aircon(kIrTransmitPin);
@@ -151,30 +160,32 @@ IRCoolixAC coolix_aircon(kIrTransmitPin);
 String scanned_ssids[kMaxNetworks];
 uint8_t scanned_count = 0;
 bool scan_running = false;
+bool scan_start_pending = false;
 uint32_t scan_started_at = 0;
 
-enum class ConnectionState : uint8_t {
-  kIdle,
-  kConnecting,
-  kConnected,
-  kFailed,
-};
-
-ConnectionState connection_state = ConnectionState::kIdle;
-uint32_t connection_started_at = 0;
+WifiRecovery wifi_recovery;
 String pending_ssid;
 String pending_password;
 bool save_pending_credentials = false;
 String saved_ssid;
 String saved_password;
-bool wifi_was_connected = false;
+String password_ssid;
+bool wifi_saved_to_flash = true;
+
+bool wifi_ready() {
+  return wifi_recovery.connected() && WiFi.status() == WL_CONNECTED;
+}
 
 bool touch_was_pressed = false;
 bool keyboard_dismiss_requested = false;
 bool payment_keyboard_dismiss_requested = false;
-bool electricity_refresh_pending = false;
-bool electricity_has_live_data = false;
-uint32_t electricity_last_success_ms = 0;
+RefreshPlan electricity_refresh;
+bool electricity_display_has_data = false;
+bool room_screen_open = false;
+rooms::Requests room_requests;
+rooms::Cache<1> areas;
+rooms::Cache<3> buildings;
+rooms::Cache<6> floors;
 uint32_t cached_payment_amount_cents = 0;
 ElectricityPaymentMethod cached_payment_method =
     ElectricityPaymentMethod::kWechat;
@@ -185,6 +196,11 @@ uint32_t pending_payment_amount_cents = 0;
 uint64_t cached_payment_created_at = 0;
 float cached_payment_balance_before_yuan = NAN;
 String cached_payment_order_id;
+String cached_payment_room_id;
+uint32_t payment_qr_received_ms = 0;
+bool payment_qr_encoded = false;
+bool payment_storage_failed = false;
+bool payment_check_pending = false;
 bool payment_recovery_pending = false;
 bool cached_payment_channel_confirmed = false;
 bool payment_cancel_pending = false;
@@ -236,10 +252,14 @@ enum class LocalPaymentStage : uint8_t {
   kRecovering,
   kConfirmationPaused,
   kInterrupted,
+  kUncertain,
 };
 
 LocalPaymentStage local_payment_stage = LocalPaymentStage::kNone;
-LocalPaymentStage payment_stage_before_new_request = LocalPaymentStage::kNone;
+enum class PaymentDialog : uint8_t { kNone, kSubmit, kStop };
+PaymentDialog payment_dialog = PaymentDialog::kNone;
+LocalPaymentStage payment_dialog_stage = LocalPaymentStage::kNone;
+String payment_dialog_room;
 
 lv_color_t color(uint32_t hex) { return lv_color_hex(hex); }
 
@@ -253,7 +273,8 @@ void hide_keyboard();
 void set_button_enabled(lv_obj_t *button, bool enabled);
 void set_button_text(lv_obj_t *button, const char *text);
 void render_payment_view();
-void clear_persisted_payment_order();
+void reset_order_ui();
+bool clear_persisted_payment_order();
 void render_aircon_view();
 void poll_room_location();
 
@@ -285,6 +306,21 @@ const char *aircon_mode_name(AirconMode mode) {
 void load_aircon_settings() {
   Preferences preferences;
   if (!preferences.begin("aircon", true)) return;
+  uint8_t state[4]{};
+  if (preferences.isKey("state_v1") &&
+      preferences.getBytes("state_v1", state, sizeof(state)) == sizeof(state) &&
+      state[0] >= static_cast<uint8_t>(AirconProfile::kMidea) &&
+      state[0] <= static_cast<uint8_t>(AirconProfile::kCoolix) &&
+      state[1] <= static_cast<uint8_t>(AirconMode::kDry) &&
+      state[2] >= 17 && state[2] <= 30 && state[3] <= 1) {
+    aircon_profile = static_cast<AirconProfile>(state[0]);
+    aircon_mode = static_cast<AirconMode>(state[1]);
+    aircon_temperature = state[2];
+    aircon_power = state[3] != 0;
+    preferences.end();
+    return;
+  }
+  // Read the previous firmware's individual keys without writing at boot.
   const uint8_t stored_profile = preferences.getUChar("profile", 0);
   if (stored_profile >= static_cast<uint8_t>(AirconProfile::kMidea) &&
       stored_profile <= static_cast<uint8_t>(AirconProfile::kCoolix)) {
@@ -300,53 +336,78 @@ void load_aircon_settings() {
   preferences.end();
 }
 
-void save_aircon_settings() {
+bool save_aircon_settings(AirconProfile profile, AirconMode mode,
+                          uint8_t temperature, bool power) {
+  // One NVS update keeps the profile and the command together.
+  const uint8_t state[] = {static_cast<uint8_t>(profile), static_cast<uint8_t>(mode),
+                           temperature, static_cast<uint8_t>(power)};
   Preferences preferences;
-  if (!preferences.begin("aircon", false)) return;
-  preferences.putUChar("profile", static_cast<uint8_t>(aircon_profile));
-  preferences.putBool("power", aircon_power);
-  preferences.putUChar("temp", aircon_temperature);
-  preferences.putUChar("mode", static_cast<uint8_t>(aircon_mode));
+  if (!preferences.begin("aircon", false)) return false;
+  const bool ok = preferences.putBytes("state_v1", state, sizeof(state)) == sizeof(state);
   preferences.end();
+  return ok;
+}
+
+template <class T>
+bool read_record(Preferences &prefs, const char *key, T *record) {
+  return prefs.getBytesLength(key) == sizeof(T) &&
+         prefs.getBytes(key, record, sizeof(T)) == sizeof(T);
+}
+
+template <class T>
+bool store_record(const char *ns, const char *key, const T &record) {
+  Preferences prefs;
+  if (!prefs.begin(ns, false)) return false;
+  const bool saved = prefs.putBytes(key, &record, sizeof(record)) == sizeof(record);
+  prefs.end();
+  return saved;
 }
 
 void load_electricity_room_settings() {
-  Preferences preferences;
-  if (!preferences.begin("room", true)) return;
-  electricity_room.area_name =
-      preferences.getString("area", electricity_room.area_name);
-  electricity_room.area_id = preferences.getString("area_id", "");
-  electricity_room.building_name =
-      preferences.getString("building", electricity_room.building_name);
-  electricity_room.building_id = preferences.getString("build_id", "");
-  electricity_room.floor =
-      static_cast<int16_t>(preferences.getInt("floor", electricity_room.floor));
-  electricity_room.room_name =
-      preferences.getString("room", electricity_room.room_name);
-  electricity_room.room_id =
-      preferences.getString("room_id", electricity_room.room_id);
-  preferences.end();
+  Preferences prefs;
+  if (!prefs.begin("room", true)) return;
+  panel_records::Room room{};
+  if (prefs.isKey("selection1")) {
+    if (!read_record(prefs, "selection1", &room)) return;
+  } else if (prefs.getBool("complete", true)) {
+    // Fallback for the old separate keys. A failed upgrade never replaces
+    // the last valid selection with a partially written set of fields.
+    if (!panel_records::copy(room.area, prefs.getString("area", "").c_str()) ||
+        !panel_records::copy(room.area_id, prefs.getString("area_id", "").c_str()) ||
+        !panel_records::copy(room.building, prefs.getString("building", "").c_str()) ||
+        !panel_records::copy(room.building_id, prefs.getString("build_id", "").c_str()) ||
+        !panel_records::copy(room.name, prefs.getString("room", "").c_str()) ||
+        !panel_records::copy(room.id, prefs.getString("room_id", "").c_str())) return;
+    room.floor = prefs.getInt("floor", 0);
+  }
+  prefs.end();
+  if (!room.valid()) return;
+  electricity_room = ElectricityRoomConfig(room.area, room.area_id, room.building,
+      room.building_id, room.floor, room.name, room.id);
   pending_room = electricity_room;
 }
 
-void save_electricity_room_settings() {
-  Preferences preferences;
-  if (!preferences.begin("room", false)) return;
-  preferences.putString("area", electricity_room.area_name);
-  preferences.putString("area_id", electricity_room.area_id);
-  preferences.putString("building", electricity_room.building_name);
-  preferences.putString("build_id", electricity_room.building_id);
-  preferences.putInt("floor", electricity_room.floor);
-  preferences.putString("room", electricity_room.room_name);
-  preferences.putString("room_id", electricity_room.room_id);
-  preferences.end();
+bool save_electricity_room_settings() {
+  panel_records::Room room{};
+  room.floor = pending_room.floor;
+  return panel_records::copy(room.area, pending_room.area_name.c_str()) &&
+         panel_records::copy(room.area_id, pending_room.area_id.c_str()) &&
+         panel_records::copy(room.building, pending_room.building_name.c_str()) &&
+         panel_records::copy(room.building_id, pending_room.building_id.c_str()) &&
+         panel_records::copy(room.name, pending_room.room_name.c_str()) &&
+         panel_records::copy(room.id, pending_room.room_id.c_str()) &&
+         room.valid() && store_record("room", "selection1", room);
 }
 
 void refresh_electricity_room_button() {
   if (electricity_room_button == nullptr) return;
   char label[64];
-  snprintf(label, sizeof(label), "%s · 设置",
-           electricity_room.room_name.c_str());
+  if (electricity_room.room_id.isEmpty() || electricity_room.room_name.length() > 10) {
+    strlcpy(label, "房间设置", sizeof(label));
+  } else {
+    snprintf(label, sizeof(label), "%s · 设置",
+             electricity_room.room_name.c_str());
+  }
   set_button_text(electricity_room_button, label);
 }
 
@@ -378,25 +439,32 @@ uint8_t coolix_mode(AirconMode mode) {
   }
 }
 
-void send_aircon_state(AirconProfile profile) {
+void send_aircon_state(AirconProfile profile, AirconMode mode,
+                        uint8_t temperature, bool power) {
   if (profile == AirconProfile::kMidea) {
     midea_aircon.stateReset();
     midea_aircon.setUseCelsius(true);
-    midea_aircon.setMode(midea_mode(aircon_mode));
-    midea_aircon.setTemp(aircon_temperature, true);
+    midea_aircon.setMode(midea_mode(mode));
+    midea_aircon.setTemp(temperature, true);
     midea_aircon.setFan(kMideaACFanAuto);
-    midea_aircon.setPower(aircon_power);
+    midea_aircon.setPower(power);
     midea_aircon.send();
   } else if (profile == AirconProfile::kCoolix) {
     coolix_aircon.stateReset();
-    coolix_aircon.setMode(coolix_mode(aircon_mode));
-    coolix_aircon.setTemp(aircon_temperature);
-    coolix_aircon.setFan(aircon_mode == AirconMode::kDry
+    coolix_aircon.setMode(coolix_mode(mode));
+    coolix_aircon.setTemp(temperature);
+    coolix_aircon.setFan(mode == AirconMode::kDry
                              ? kCoolixFanAuto0
                              : kCoolixFanAuto);
-    coolix_aircon.setPower(aircon_power);
+    coolix_aircon.setPower(power);
     coolix_aircon.send();
   }
+}
+
+void send_current_aircon_command() {
+  temperature_pending = false;
+  send_aircon_state(aircon_profile, aircon_mode, aircon_temperature, aircon_power);
+  save_aircon_settings(aircon_profile, aircon_mode, aircon_temperature, aircon_power);
 }
 
 void initialize_aircon_ir() {
@@ -413,103 +481,142 @@ void set_electricity_refresh_text(const char *text) {
   set_button_text(electricity_refresh_button, text);
 }
 
-void load_cached_electricity() {
-  Preferences preferences;
-  if (!preferences.begin("electricity", true)) return;
-  if (!preferences.getBool("valid", false)) {
-    preferences.end();
-    return;
+// These short, fixed messages are all present in the bundled LVGL font.
+// Do not expose server responses, school identifiers or tokens on the panel.
+const char *query_error_text(ElectricityError reason) {
+  switch (reason) {
+    case ElectricityError::kUnconfigured: return "未配置账号";
+    case ElectricityError::kAuthentication: return "账号校验失败";
+    case ElectricityError::kNetwork: return "网络失败";
+    case ElectricityError::kInvalidData: return "数据无效";
+    case ElectricityError::kMeterUnresolved: return "电表未确认";
+    case ElectricityError::kInvalidBalance: return "余额无效";
+    case ElectricityError::kRateLimited: return "稍后重试";
+    default: return "查询失败";
   }
-  const String cached_room_id = preferences.getString("room_id", "");
-  if (cached_room_id != electricity_room.room_id) {
-    preferences.end();
-    return;
-  }
-  ElectricityData data{};
-  data.balance_yuan = preferences.getFloat("balance", 0);
-  data.yesterday_kwh = preferences.getFloat("usage", 0);
-  data.arrears_yuan = preferences.getFloat("arrears", 0);
-  const String last_read = preferences.getString("last_read", "--");
-  const String fetched = preferences.getString("fetched", "--");
-  strlcpy(data.last_read, last_read.c_str(), sizeof(data.last_read));
-  strlcpy(data.fetched_at, fetched.c_str(), sizeof(data.fetched_at));
-  preferences.end();
+}
 
-  char value[32];
+void set_balance_status(const char *message, bool warning) {
+  lv_label_set_text(balance_status_label, message);
+  lv_obj_set_style_text_color(balance_status_label,
+                              color(warning ? kThemeWarning : kThemeSuccess),
+                              LV_PART_MAIN);
+  lv_label_set_text(home_power_hint,
+                    warning && electricity_display_has_data
+                        ? "旧数据 · 查看详情" : "查看电费详情");
+  lv_obj_set_style_text_color(home_power_hint,
+                              color(warning ? kThemeWarning : kThemeInfo),
+                              LV_PART_MAIN);
+}
+
+void show_electricity_data(const ElectricityData &data) {
+  char value[48];
   snprintf(value, sizeof(value), "%.2f", data.balance_yuan);
   lv_label_set_text(home_balance_value, value);
   lv_label_set_text(electricity_balance_value, value);
-  snprintf(value, sizeof(value), "昨日用量\n%.2f 度", data.yesterday_kwh);
-  lv_label_set_text(home_usage_value, value);
-  snprintf(value, sizeof(value), "%.2f", data.yesterday_kwh);
-  lv_label_set_text(electricity_usage_value, value);
-  snprintf(value, sizeof(value), "%.2f", data.arrears_yuan);
-  lv_label_set_text(electricity_arrears_value, value);
-  snprintf(value, sizeof(value), "%s", data.last_read);
-  lv_label_set_text(electricity_meter_label, value);
+  if (isfinite(data.yesterday_kwh)) {
+    snprintf(value, sizeof(value), "昨日用量\n%.2f 度", data.yesterday_kwh);
+    lv_label_set_text(home_usage_value, value);
+    snprintf(value, sizeof(value), "%.2f", data.yesterday_kwh);
+    lv_label_set_text(electricity_usage_value, value);
+  } else {
+    lv_label_set_text(home_usage_value, "昨日用量\n--.-- 度");
+    lv_label_set_text(electricity_usage_value, "--.--");
+  }
+  if (isfinite(data.arrears_yuan)) {
+    snprintf(value, sizeof(value), "%.2f", data.arrears_yuan);
+    lv_label_set_text(electricity_arrears_value, value);
+  } else {
+    lv_label_set_text(electricity_arrears_value, "--.--");
+  }
+  // Use the timestamp paired with this balance, including when restoring NVS.
+  // A legacy reading or an unsynchronised clock has no usable refresh time.
+  const char *stamp = data.fetched_at;
+  const bool has_time = strlen(stamp) == 19 && strncmp(stamp, "2023-", 5) >= 0;
+  lv_label_set_text(electricity_refresh_time_label, has_time ? stamp : "--");
+  electricity_display_has_data = true;
+}
+
+void load_cached_electricity() {
+  if (electricity_room.room_id.isEmpty()) return;
+  Preferences prefs;
+  if (!prefs.begin("electricity", true)) return;
+  panel_records::Reading last{};
+  if (prefs.isKey("reading1")) {
+    if (!read_record(prefs, "reading1", &last)) return;
+  } else if (prefs.getBool("valid", false)) {
+    if (!panel_records::copy(last.room, prefs.getString("room_id", "").c_str())) return;
+    last.value.balance_yuan = prefs.getFloat("balance", NAN);
+    last.value.yesterday_kwh = prefs.getFloat("usage", NAN);
+    last.value.arrears_yuan = prefs.getFloat("arrears", NAN);
+  }
+  prefs.end();
+  if (!last.valid(electricity_room.room_id.c_str())) return;
+  show_electricity_data(last.value);
+  set_balance_status("旧数据", true);
 }
 
 void load_cached_payment_order() {
-  Preferences preferences;
-  if (!preferences.begin("payment", false)) return;
-  const bool discarded_order = preferences.getBool("valid", false);
-  // Payment-channel cookies and sessions are intentionally RAM-only. On every
-  // boot, discard any unfinished UI order instead of presenting a recovery or
-  // verification path that cannot reliably reconstruct the original session.
-  preferences.clear();
-  preferences.end();
-
-  local_payment_stage = LocalPaymentStage::kNone;
-  cached_payment_amount_cents = 0;
-  cached_payment_created_at = 0;
-  cached_payment_balance_before_yuan = NAN;
-  cached_payment_order_id = "";
-  cached_payment_qr = "";
-  cached_payment_channel_confirmed = false;
-  payment_recovery_pending = false;
+  Preferences prefs;
+  if (!prefs.begin("payment", true)) return;
+  panel_records::Order record{};
+  if (!prefs.isKey("pending1")) {
+    // Legacy orders lack a room ID. Never attach them to a new room.
+    if (!prefs.getBool("valid", false)) return;
+    const uint8_t stage = prefs.getUChar("stage", 0);
+    if (!stage || stage == static_cast<uint8_t>(LocalPaymentStage::kCredited) ||
+        stage == static_cast<uint8_t>(LocalPaymentStage::kExpired)) return;
+    local_payment_stage = LocalPaymentStage::kUncertain;
+  } else if (!read_record(prefs, "pending1", &record) ||
+             !record.matches_room(electricity_room.room_id.c_str())) {
+    local_payment_stage = LocalPaymentStage::kUncertain;
+  } else {
+    cached_payment_room_id = record.room;
+    cached_payment_amount_cents = record.cents;
+    cached_payment_method = record.method;
+    cached_payment_created_at = record.created_at;
+    cached_payment_balance_before_yuan = record.previous_balance;
+    if (!record.verifiable(electricity_room.room_id.c_str())) {
+      local_payment_stage = LocalPaymentStage::kUncertain;
+    } else {
+      cached_payment_order_id = record.id;
+      cached_payment_channel_confirmed =
+          record.progress == panel_records::Progress::kChannelPaid;
+      // A paid order gets one bounded read after Wi-Fi returns. No automatic
+      // resubmission, no QR/cookie replay and no resumption of channel polling.
+      payment_recovery_pending = cached_payment_channel_confirmed;
+      local_payment_stage = payment_recovery_pending
+          ? LocalPaymentStage::kConfirmationPaused : LocalPaymentStage::kInterrupted;
+    }
+  }
+  prefs.end();
   render_payment_view();
-  Serial.println(discarded_order
-                     ? "[payment-restore] discarded persisted order"
-                     : "[payment-restore] no persisted order");
 }
 
 void apply_electricity_data(const ElectricityData &data) {
-  char value[64];
-  snprintf(value, sizeof(value), "%.2f", data.balance_yuan);
-  lv_label_set_text(home_balance_value, value);
-  lv_label_set_text(electricity_balance_value, value);
-  snprintf(value, sizeof(value), "昨日用量\n%.2f 度", data.yesterday_kwh);
-  lv_label_set_text(home_usage_value, value);
-  snprintf(value, sizeof(value), "%.2f", data.yesterday_kwh);
-  lv_label_set_text(electricity_usage_value, value);
-  snprintf(value, sizeof(value), "%.2f", data.arrears_yuan);
-  lv_label_set_text(electricity_arrears_value, value);
-  snprintf(value, sizeof(value), "%s", data.last_read);
-  lv_label_set_text(electricity_meter_label, value);
-  Preferences preferences;
-  if (preferences.begin("electricity", false)) {
-    preferences.putBool("valid", true);
-    preferences.putFloat("balance", data.balance_yuan);
-    preferences.putFloat("usage", data.yesterday_kwh);
-    preferences.putFloat("arrears", data.arrears_yuan);
-    preferences.putString("last_read", data.last_read);
-    preferences.putString("fetched", data.fetched_at);
-    preferences.putString("room_id", electricity_room.room_id);
-    preferences.end();
-  }
-  electricity_has_live_data = true;
-  electricity_last_success_ms = millis();
+  show_electricity_data(data);
+  panel_records::Reading last{};
+  last.value = data;
+  const bool saved = panel_records::copy(last.room, electricity_room.room_id.c_str()) &&
+                     last.valid(electricity_room.room_id.c_str()) &&
+                     store_record("electricity", "reading1", last);
+  set_balance_status(saved ? "" : "未保存", !saved);
 }
 
 void invalidate_electricity_cache() {
+  // A completed order or a partially entered amount belongs to the old room.
+  reset_order_ui();
+  lv_textarea_set_text(payment_amount_input, "");
+  lv_label_set_text(payment_status_label, "输入金额后选择支付方式");
+  set_button_enabled(electricity_refresh_button, true);
   Preferences preferences;
   if (preferences.begin("electricity", false)) {
     preferences.clear();
     preferences.end();
   }
-  electricity_has_live_data = false;
-  electricity_last_success_ms = 0;
-  electricity_refresh_pending = false;
+  electricity_display_has_data = false;
+  electricity_refresh.clear();
+  set_balance_status("", false);
   if (home_balance_value != nullptr) lv_label_set_text(home_balance_value, "--.--");
   if (home_usage_value != nullptr) {
     lv_label_set_text(home_usage_value, "昨日用量\n--.-- 度");
@@ -523,60 +630,63 @@ void invalidate_electricity_cache() {
   if (electricity_arrears_value != nullptr) {
     lv_label_set_text(electricity_arrears_value, "--.--");
   }
-  if (electricity_meter_label != nullptr) {
-    lv_label_set_text(electricity_meter_label, "--");
+  if (electricity_refresh_time_label != nullptr) {
+    lv_label_set_text(electricity_refresh_time_label, "--");
   }
 }
 
+void queue_refresh_after_wifi() {
+  if (!electricity_room.room_id.isEmpty()) electricity_refresh.connected(millis());
+}
+
 void request_electricity_refresh() {
-  if (electricity_is_fetching()) return;
   if (electricity_room.room_id.isEmpty()) {
     set_electricity_refresh_text("设置房间");
     return;
   }
-  if (WiFi.status() != WL_CONNECTED) {
+  electricity_refresh.request(millis());
+  if (!wifi_ready()) {
     set_electricity_refresh_text("请联网");
-    return;
-  }
-  if (!electricity_can_start_fetch()) {
+  } else if (!electricity_can_start_fetch() || electricity_refresh.limited(millis())) {
     set_electricity_refresh_text("稍后刷新");
-    return;
   }
-  if (!electricity_start_fetch()) {
-    set_electricity_refresh_text("重试");
-    return;
-  }
-  set_button_enabled(electricity_refresh_button, false);
-  set_electricity_refresh_text("查询中");
-  Serial.println("[electricity] fetch started");
 }
 
 void poll_electricity() {
   ElectricityResult result{};
+  const uint32_t now = millis();
   if (electricity_take_result(&result)) {
     set_button_enabled(electricity_refresh_button, true);
-    set_electricity_refresh_text(result.success ? "刷新" : "重试");
-    if (result.success) {
+    if (result.success && isfinite(result.data.balance_yuan)) {
       apply_electricity_data(result.data);
-      Serial.printf("[electricity] balance=%.2f usage=%.2f arrears=%.2f read=%s\n",
-                    result.data.balance_yuan, result.data.yesterday_kwh,
-                    result.data.arrears_yuan, result.data.last_read);
+      if (!wifi_ready()) set_balance_status("离线数据", true);
+      electricity_refresh.success(now);
+      set_electricity_refresh_text("刷新");
     } else {
-      Serial.printf("[electricity] failed: %s\n", result.error);
+      electricity_refresh.failure(now, result.reason == ElectricityError::kRateLimited,
+                                  result.reason == ElectricityError::kUnconfigured ||
+                                  result.reason == ElectricityError::kAuthentication);
+      set_balance_status(query_error_text(result.reason), true);
+      set_electricity_refresh_text("重试");
     }
   }
 
-  if (electricity_refresh_pending && WiFi.status() == WL_CONNECTED &&
-      electricity_can_start_fetch() &&
-      !payment_recovery_pending) {
-    electricity_refresh_pending = false;
-    request_electricity_refresh();
-  } else if (electricity_has_live_data && WiFi.status() == WL_CONNECTED &&
-             electricity_can_start_fetch() &&
-             millis() - electricity_last_success_ms >=
-                 kElectricityRefreshIntervalMs) {
-    request_electricity_refresh();
+  // Give the cascade priority, but don't suspend the saved room indefinitely
+  // when the user leaves the settings page open.
+  const bool editing = room_screen_open && (room_requests.pending ||
+      room_requests.active || now - room_requests.selected_at < 60000UL);
+  if (!electricity_refresh.due(now) || electricity_room.room_id.isEmpty() ||
+      editing || payment_recovery_pending || !wifi_ready() ||
+      !electricity_can_start_fetch()) return;
+  if (!electricity_start_fetch()) {
+    electricity_refresh.failure(now);
+    set_balance_status("稍后重试", true);
+    set_electricity_refresh_text("重试");
+    return;
   }
+  electricity_refresh.started();
+  set_button_enabled(electricity_refresh_button, false);
+  set_electricity_refresh_text("查询中");
 }
 
 void set_label_font(lv_obj_t *object) {
@@ -629,6 +739,17 @@ void show_payment_keyboard() {
   hide_keyboard();
   if (payment_keyboard == nullptr) {
     payment_keyboard = lv_keyboard_create(lv_layer_top());
+    // Only expose keys that are valid for unsigned decimal amounts.
+    static const char *keys[] = {
+        "1", "2", "3", LV_SYMBOL_KEYBOARD, "\n",
+        "4", "5", "6", LV_SYMBOL_OK, "\n",
+        "7", "8", "9", LV_SYMBOL_BACKSPACE, "\n",
+        "0", ".", LV_SYMBOL_LEFT, LV_SYMBOL_RIGHT, ""};
+    static const lv_btnmatrix_ctrl_t controls[] = {
+        1, 1, 1, LV_KEYBOARD_CTRL_BTN_FLAGS | 2,
+        1, 1, 1, LV_KEYBOARD_CTRL_BTN_FLAGS | 2,
+        1, 1, 1, 2, 2, 1, 1, 1};
+    lv_keyboard_set_map(payment_keyboard, LV_KEYBOARD_MODE_NUMBER, keys, controls);
     lv_keyboard_set_mode(payment_keyboard, LV_KEYBOARD_MODE_NUMBER);
     lv_obj_set_size(payment_keyboard, 480, 160);
     lv_obj_align(payment_keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -653,28 +774,18 @@ void show_payment_keyboard() {
 }
 
 uint32_t payment_amount_cents() {
-  if (payment_amount_input == nullptr) return 0;
-  const char *text = lv_textarea_get_text(payment_amount_input);
-  if (text == nullptr || *text == '\0') return 0;
-  char *end = nullptr;
-  const double value = strtod(text, &end);
-  if (end == text || *end != '\0' || !isfinite(value) || value < 0.01 ||
-      value > 100000.0) {
-    return 0;
-  }
-  return static_cast<uint32_t>(llround(value * 100.0));
+  return payment_amount_input
+      ? payment_guard::amount_cents(lv_textarea_get_text(payment_amount_input)) : 0;
 }
 
 const char *payment_method_name(ElectricityPaymentMethod method) {
-  return method == ElectricityPaymentMethod::kWechat ? "微信" : "支付宝";
+  return method == ElectricityPaymentMethod::kWechat ? "微信支付" : "支付宝";
 }
 
 bool payment_order_is_active() {
-  return local_payment_stage == LocalPaymentStage::kRequesting ||
-         local_payment_stage == LocalPaymentStage::kWaiting ||
-         local_payment_stage == LocalPaymentStage::kChannelPaid ||
-         local_payment_stage == LocalPaymentStage::kWarning ||
-         local_payment_stage == LocalPaymentStage::kRecovering;
+  return local_payment_stage != LocalPaymentStage::kNone &&
+         local_payment_stage != LocalPaymentStage::kCredited &&
+         local_payment_stage != LocalPaymentStage::kExpired;
 }
 
 void set_button_text(lv_obj_t *button, const char *text) {
@@ -684,257 +795,174 @@ void set_button_text(lv_obj_t *button, const char *text) {
 }
 
 uint32_t payment_qr_remaining_seconds() {
-  if (cached_payment_created_at == 0) return 0;
   const time_t now = time(nullptr);
-  if (now <= 1700000000) return kPaymentQrLifetimeSeconds;
-  const uint64_t elapsed = static_cast<uint64_t>(now) -
-                           cached_payment_created_at;
-  return elapsed >= kPaymentQrLifetimeSeconds
-             ? 0
-             : static_cast<uint32_t>(kPaymentQrLifetimeSeconds - elapsed);
+  if (now < 1700000000) return 0;
+  return panel_records::seconds_left(cached_payment_created_at, now,
+      payment_qr_received_ms, millis(), kPaymentQrLifetimeSeconds);
 }
 
-void persist_payment_order() {
-  Preferences preferences;
-  if (!preferences.begin("payment", false)) return;
-  preferences.putBool("valid", local_payment_stage != LocalPaymentStage::kNone);
-  preferences.putUChar("schema", 4);
-  preferences.putUChar("stage", static_cast<uint8_t>(local_payment_stage));
-  preferences.putUChar("method", static_cast<uint8_t>(cached_payment_method));
-  preferences.putUInt("amount", cached_payment_amount_cents);
-  preferences.putULong64("created", cached_payment_created_at);
-  preferences.putFloat("balance", cached_payment_balance_before_yuan);
-  preferences.putString("order", cached_payment_order_id);
-  preferences.putBool("channel_paid", cached_payment_channel_confirmed);
-  preferences.end();
+bool clear_persisted_payment_order() {
+  Preferences prefs;
+  if (!prefs.begin("payment", false)) return false;
+  const bool ok = prefs.clear();
+  prefs.end();
+  return ok;
 }
 
-void clear_persisted_payment_order() {
-  Preferences preferences;
-  if (!preferences.begin("payment", false)) return;
-  preferences.clear();
-  preferences.end();
+bool persist_payment_order() {
+  panel_records::Order record{};
+  record.created_at = cached_payment_created_at;
+  record.cents = cached_payment_amount_cents;
+  record.previous_balance = cached_payment_balance_before_yuan;
+  record.method = cached_payment_method;
+  if (!panel_records::copy(record.room, cached_payment_room_id.c_str()) ||
+      !record.matches_room(electricity_room.room_id.c_str())) return false;
+  record.progress = panel_records::Progress::kUncertain;
+  if (payment_guard::valid_order(cached_payment_order_id.c_str()) &&
+      panel_records::copy(record.id, cached_payment_order_id.c_str())) {
+    record.progress = cached_payment_channel_confirmed
+        ? panel_records::Progress::kChannelPaid : panel_records::Progress::kPending;
+  }
+  return store_record("payment", "pending1", record);
+}
+
+bool payment_qr_available() {
+  return (local_payment_stage == LocalPaymentStage::kWaiting ||
+          local_payment_stage == LocalPaymentStage::kWarning) &&
+         !cached_payment_channel_confirmed && !cached_payment_qr.isEmpty() &&
+         cached_payment_room_id == electricity_room.room_id &&
+         payment_qr_remaining_seconds() != 0;
 }
 
 void render_payment_view() {
-  if (payment_form_view == nullptr || payment_order_view == nullptr) return;
-  const bool show_order = local_payment_stage != LocalPaymentStage::kNone;
-  if (show_order) {
-    lv_obj_add_flag(payment_form_view, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(payment_order_view, LV_OBJ_FLAG_HIDDEN);
-  } else {
+  if (!payment_form_view || !payment_order_view) return;
+  using Stage = LocalPaymentStage;
+  const Stage stage = local_payment_stage;
+  if (stage == Stage::kNone) {
     lv_obj_clear_flag(payment_form_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(payment_order_view, LV_OBJ_FLAG_HIDDEN);
     return;
   }
-
-  const ElectricityPaymentMethod display_method =
-      local_payment_stage == LocalPaymentStage::kRequesting
-          ? pending_payment_method
-          : cached_payment_method;
-  const uint32_t display_amount =
-      local_payment_stage == LocalPaymentStage::kRequesting
-          ? pending_payment_amount_cents
-          : cached_payment_amount_cents;
-  const char *title_suffix =
-      local_payment_stage == LocalPaymentStage::kCredited
-          ? " · 已到账"
-          : (local_payment_stage == LocalPaymentStage::kChannelPaid
-                 ? " · 已支付"
-                 : "");
-  char title[80];
-  snprintf(title, sizeof(title), "%s支付  ¥%.2f%s",
-           payment_method_name(display_method), display_amount / 100.0f,
-           title_suffix);
+  lv_obj_add_flag(payment_form_view, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(payment_order_view, LV_OBJ_FLAG_HIDDEN);
+  const bool paid = cached_payment_channel_confirmed;
+  const bool paused = stage == Stage::kConfirmationPaused ||
+                      stage == Stage::kInterrupted;
+  const bool can_check = paused && !payment_check_pending && !payment_recovery_pending;
+  char title[128];
+  if (stage == Stage::kUncertain) {
+    strlcpy(title, "请核对原订单", sizeof(title));
+  } else {
+    snprintf(title, sizeof(title), "%s  ¥%.2f · %s",
+             payment_method_name(cached_payment_method),
+             cached_payment_amount_cents / 100.0, electricity_room.room_name.c_str());
+  }
   lv_label_set_text(payment_order_title, title);
-  const char *state = "等待扫码付款";
-  const char *steps =
-      "#4ADE80 ● 订单创建#  #4ADE80 ─#  "
-      "#7DD3FC ○ 支付确认#  #CBD5E1 ─#  "
-      "#94A3B8 ○ 电费到账#";
-  const char *hint = "关闭二维码不会停止后台查询";
+  const char *state = "";
+  const char *hint = "";
   uint32_t state_color = kThemeInfo;
-  switch (local_payment_stage) {
-    case LocalPaymentStage::kRequesting:
-      state = "正在创建订单与支付二维码…";
-      steps =
-          "#7DD3FC ● 订单创建#  #CBD5E1 ─#  "
-          "#94A3B8 ○ 支付确认#  #CBD5E1 ─#  "
-          "#94A3B8 ○ 电费到账#";
-      hint = "请稍候，不要重复点击";
+  switch (stage) {
+    case Stage::kRequesting:
+      state = "正在申请支付二维码…";
+      hint = "请稍候，请勿重复点击";
       break;
-    case LocalPaymentStage::kWaiting:
+    case Stage::kWaiting:
       state = "等待扫码付款";
+      hint = "关闭二维码后仍会查询支付状态";
       break;
-    case LocalPaymentStage::kChannelPaid:
-      state = "支付成功，等待电费入账";
-      steps =
-          "#4ADE80 ● 订单创建#  #4ADE80 ─#  "
-          "#4ADE80 ● 支付确认#  #FBBF24 ─#  "
-          "#FBBF24 ○ 电费到账#";
-      hint = "请勿重复支付，学校入账可能稍有延迟";
+    case Stage::kChannelPaid:
+    case Stage::kRecovering:
+      state = "已支付，正在确认电费到账";
+      hint = "请勿重复支付";
       state_color = kThemeWarning;
       break;
-    case LocalPaymentStage::kCredited:
+    case Stage::kCredited:
       state = "缴费成功，电费已到账";
-      steps =
-          "#4ADE80 ● 订单创建#  #4ADE80 ─#  "
-          "#4ADE80 ● 支付确认#  #4ADE80 ─#  "
-          "#4ADE80 ● 电费到账#";
-      hint = "电费数据已自动刷新";
+      hint = "请查看最新余额与抄表时间";
       state_color = kThemeSuccess;
       break;
-    case LocalPaymentStage::kExpired:
-      state = "订单或二维码已过期";
-      steps =
-          "#4ADE80 ● 订单创建#  #CBD5E1 ─#  "
-          "#94A3B8 ○ 支付确认#  #CBD5E1 ─#  "
-          "#94A3B8 ○ 电费到账#";
-      hint = "可以新建缴费订单";
+    case Stage::kExpired:
+      state = "二维码已过期";
+      hint = "已支付请先核对订单";
       state_color = kThemeTextSubtle;
       break;
-    case LocalPaymentStage::kWarning:
-      state = "状态查询暂时失败，正在重试";
-      steps = cached_payment_channel_confirmed
-                  ? "#4ADE80 ● 订单创建#  #4ADE80 ─#  "
-                    "#4ADE80 ● 支付确认#  #FBBF24 ─#  "
-                    "#FBBF24 ○ 电费到账#"
-                  : "#4ADE80 ● 订单创建#  #FBBF24 ─#  "
-                    "#FBBF24 ○ 支付确认#  #CBD5E1 ─#  "
-                    "#94A3B8 ○ 电费到账#";
-      hint = cached_payment_channel_confirmed
-                 ? "已支付；学校查询失败，正在退避重试"
-                 : "支付查询失败，正在退避重试";
+    case Stage::kWarning:
+      state = paid ? "已支付，到账查询稍后重试" : "支付查询稍后重试";
+      hint = "请勿重复支付";
       state_color = kThemeWarning;
       break;
-    case LocalPaymentStage::kRecovering:
-      state = "已支付，正在恢复到账确认";
-      steps =
-          "#4ADE80 ● 订单创建#  #4ADE80 ─#  "
-          "#4ADE80 ● 支付确认#  #7DD3FC ─#  "
-          "#7DD3FC ○ 电费到账#";
-      hint = "仅查询学校订单，不会重新请求支付渠道";
-      state_color = kThemeInfo;
+    case Stage::kConfirmationPaused:
+      state = "已支付，到账尚未确认";
+      hint = payment_recovery_pending ? "联网后自动核验一次" : "可核验原订单，请勿重复支付";
+      state_color = kThemeWarning;
       break;
-    case LocalPaymentStage::kConfirmationPaused:
-      state = "已支付，自动到账确认已暂停";
-      steps =
-          "#4ADE80 ● 订单创建#  #4ADE80 ─#  "
-          "#4ADE80 ● 支付确认#  #94A3B8 ─#  "
-          "#94A3B8 ○ 电费到账#";
-      hint = "可手动确认到账，或稍后新建缴费";
-      state_color = kThemeTextSubtle;
+    case Stage::kInterrupted:
+      state = payment_check_pending ? "正在核验原订单…" : "支付中断，尚未确认到账";
+      hint = "仅核验原订单，请勿重复支付";
+      state_color = kThemeWarning;
       break;
-    case LocalPaymentStage::kInterrupted:
-      state = electricity_is_payment_running()
-                  ? "正在核验这笔中断订单…"
-                  : "支付会话已中断，支付尚未确认";
-      steps =
-          "#4ADE80 ● 订单创建#  #CBD5E1 ─#  "
-          "#94A3B8 ○ 支付确认#  #CBD5E1 ─#  "
-          "#94A3B8 ○ 电费到账#";
-      hint = electricity_is_payment_running()
-                 ? "仅核对这一订单号；查不到不会标记为已支付"
-                 : "固件更新丢失了渠道会话，可主动核验一次";
-      state_color = electricity_is_payment_running() ? kThemeInfo
-                                                     : kThemeTextSubtle;
+    case Stage::kUncertain:
+      state = "原订单状态尚未确认";
+      hint = "请先在学校平台核对，请勿重复支付";
+      state_color = kThemeWarning;
       break;
-    case LocalPaymentStage::kNone:
-      break;
+    case Stage::kNone: return;
   }
   lv_label_set_text(payment_order_state, state);
-  lv_obj_set_style_text_color(payment_order_state, color(state_color),
-                              LV_PART_MAIN);
+  lv_obj_set_style_text_color(payment_order_state, color(state_color), LV_PART_MAIN);
+  const char *steps =
+      stage == Stage::kUncertain ? "○ 订单创建  ─  ○ 支付确认  ─  ○ 电费到账" :
+      stage == Stage::kRequesting ? "#7DD3FC ● 订单创建#  ─  ○ 支付确认  ─  ○ 电费到账" :
+      stage == Stage::kCredited ? "#4ADE80 ● 订单创建  ─  ● 支付确认  ─  ● 电费到账#" :
+      paid ? "#4ADE80 ● 订单创建  ─  ● 支付确认#  ─  #FBBF24 ○ 电费到账#" :
+             "#4ADE80 ● 订单创建#  ─  #7DD3FC ○ 支付确认#  ─  ○ 电费到账";
   lv_label_set_text(payment_order_steps, steps);
-  lv_label_set_text(payment_order_hint, hint);
-  const bool confirmation_paused =
-      local_payment_stage == LocalPaymentStage::kConfirmationPaused ||
-      (local_payment_stage == LocalPaymentStage::kWarning &&
-       cached_payment_channel_confirmed &&
-       !electricity_is_payment_running());
-  const bool interrupted = local_payment_stage == LocalPaymentStage::kInterrupted;
+  lv_label_set_text(payment_order_hint, payment_storage_failed ?
+                    "订单保存失败，请在学校平台核对" : hint);
   set_button_text(payment_view_qr_button,
-                  interrupted
-                      ? (electricity_is_payment_running() ? "正在核验…"
-                                                          : "核验这笔订单")
-                      : (confirmation_paused ? "手动确认到账" : "查看二维码"));
-  set_button_text(payment_new_order_button, "新建缴费");
-  set_button_enabled(payment_view_qr_button,
-                     (interrupted && !electricity_is_payment_running()) ||
-                         confirmation_paused ||
-                         (!cached_payment_qr.isEmpty() &&
-                          local_payment_stage == LocalPaymentStage::kWaiting));
+      paused ? (payment_check_pending ? "正在核验…" : "核验原订单") :
+      paid ? "已支付" : "查看二维码");
+  set_button_text(payment_new_order_button, stage == Stage::kUncertain
+                       ? "核对后关闭" : payment_order_is_active()
+                      ? "停止查询" : "新建缴费");
+  set_button_enabled(payment_view_qr_button, can_check || payment_qr_available());
   set_button_enabled(payment_new_order_button,
-                     local_payment_stage != LocalPaymentStage::kRequesting);
-  lv_obj_invalidate(payment_order_view);
-}
-
-void restore_payment_stage_after_warning() {
-  local_payment_stage = cached_payment_channel_confirmed
-                            ? LocalPaymentStage::kChannelPaid
-                            : LocalPaymentStage::kWaiting;
+                     stage != Stage::kRequesting && stage != Stage::kRecovering &&
+                     !payment_check_pending);
 }
 
 void close_payment_qr_overlay() {
-  if (payment_qr_overlay != nullptr) {
-    lv_obj_add_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN);
-  }
+  if (payment_qr_overlay) lv_obj_add_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN);
+}
+
+void update_payment_countdown() {
+  const uint32_t seconds = payment_qr_remaining_seconds();
+  char value[64];
+  snprintf(value, sizeof(value), "剩余 %02lu:%02lu",
+           static_cast<unsigned long>(seconds / 60),
+           static_cast<unsigned long>(seconds % 60));
+  lv_label_set_text(payment_qr_hint, value);
 }
 
 void show_payment_qr_overlay() {
-  if (cached_payment_qr.isEmpty() || payment_qr_overlay == nullptr ||
-      payment_qr_object == nullptr) {
-    return;
-  }
-  const bool wechat =
-      cached_payment_method == ElectricityPaymentMethod::kWechat;
-  char title[64];
-  snprintf(title, sizeof(title), "%s支付  ¥%.2f",
-           wechat ? "微信" : "支付宝",
-           cached_payment_amount_cents / 100.0f);
-  lv_label_set_text(payment_qr_title, title);
-  if (local_payment_stage == LocalPaymentStage::kChannelPaid ||
-      local_payment_stage == LocalPaymentStage::kCredited ||
-      local_payment_stage == LocalPaymentStage::kExpired) {
-    lv_obj_add_flag(payment_qr_object, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(payment_qr_result, LV_OBJ_FLAG_HIDDEN);
-    if (local_payment_stage == LocalPaymentStage::kChannelPaid) {
-      lv_label_set_text(payment_qr_title, "支付成功");
-      lv_label_set_text(payment_qr_result,
-                        "支付渠道已确认收款\n\n正在等待电费系统入账\n请勿重复支付");
-      lv_label_set_text(payment_qr_hint, "关闭后仍会在后台继续确认");
-    } else if (local_payment_stage == LocalPaymentStage::kCredited) {
-      lv_label_set_text(payment_qr_title, "缴费已到账");
-      char result[96];
-      snprintf(result, sizeof(result),
-               "本次缴费  ¥%.2f\n\n学校电费记录已确认\n正在刷新余额",
-               cached_payment_amount_cents / 100.0f);
-      lv_label_set_text(payment_qr_result, result);
-      lv_label_set_text(payment_qr_hint, "点击卡片外部完成");
-    } else {
-      lv_label_set_text(payment_qr_title, "订单已过期");
-      lv_label_set_text(payment_qr_result,
-                        "当前二维码已失效\n\n请关闭后新建缴费订单");
-      lv_label_set_text(payment_qr_hint, "点击卡片外部关闭");
+  if (!payment_qr_available() || !payment_qr_object || !payment_qr_overlay ||
+      lv_scr_act() != electricity_screen) return;
+  if (!payment_qr_encoded) {
+    // Encoding and redrawing the full QR canvas is expensive. Do it once
+    // for each new payload, never for a countdown or a repeated poll result.
+    if (lv_qrcode_update(payment_qr_object, cached_payment_qr.c_str(),
+                         cached_payment_qr.length()) != LV_RES_OK) {
+      lv_label_set_text(payment_order_hint, "二维码生成失败，请核对原订单");
+      return;
     }
-    lv_obj_clear_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(payment_qr_overlay);
-    return;
+    payment_qr_encoded = true;
   }
-  lv_obj_clear_flag(payment_qr_object, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_flag(payment_qr_result, LV_OBJ_FLAG_HIDDEN);
-  const uint32_t remaining = payment_qr_remaining_seconds();
-  char hint[96];
-  snprintf(hint, sizeof(hint),
-           "请使用手机扫码支付\n剩余 %02lu:%02lu · 点击卡片外可关闭",
-           static_cast<unsigned long>(remaining / 60),
-           static_cast<unsigned long>(remaining % 60));
-  lv_label_set_text(payment_qr_hint, hint);
-  if (lv_qrcode_update(payment_qr_object, cached_payment_qr.c_str(),
-                       cached_payment_qr.length()) != LV_RES_OK) {
-    set_payment_status("二维码生成失败，请稍后重试", 0xDC2626);
-    return;
-  }
+  char title[64];
+  snprintf(title, sizeof(title), "%s  ¥%.2f",
+           payment_method_name(cached_payment_method),
+           cached_payment_amount_cents / 100.0);
+  lv_label_set_text(payment_qr_title, title);
+  update_payment_countdown();
   lv_obj_clear_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(payment_qr_overlay);
 }
@@ -944,165 +972,219 @@ void set_payment_busy(bool busy) {
   set_button_enabled(alipay_pay_button, !busy);
 }
 
-void request_payment(ElectricityPaymentMethod method) {
-  hide_payment_keyboard();
-  const uint32_t cents = payment_amount_cents();
-  if (cents < 1) {
-    set_payment_status("缴费金额不能少于 0.01 元", 0xDC2626);
-    return;
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    set_payment_status("请先连接 WiFi 后再申请支付二维码", 0xDC2626);
-    return;
-  }
-  electricity_cancel_payment_monitor();
+void dismiss_payment_dialog() {
+  payment_dialog = PaymentDialog::kNone;
+  payment_dialog_room = "";
+  if (payment_confirm_overlay) lv_obj_add_flag(payment_confirm_overlay, LV_OBJ_FLAG_HIDDEN);
+}
+
+void reset_order_ui() {
+  close_payment_qr_overlay();
+  dismiss_payment_dialog();
+  cached_payment_qr = "";
+  cached_payment_order_id = "";
+  cached_payment_room_id = "";
+  cached_payment_amount_cents = 0;
+  cached_payment_created_at = 0;
+  cached_payment_balance_before_yuan = NAN;
+  cached_payment_channel_confirmed = false;
   payment_recovery_pending = false;
-  pending_payment_method = method;
-  pending_payment_amount_cents = cents;
+  payment_check_pending = false;
+  payment_qr_encoded = false;
+  payment_storage_failed = false;
+  local_payment_stage = LocalPaymentStage::kNone;
+  render_payment_view();
+}
+
+bool ready_to_pay(uint32_t cents) {
+  if (payment_cancel_pending || electricity_is_payment_running() ||
+      local_payment_stage != LocalPaymentStage::kNone) return false;
+  if (electricity_room.room_id.isEmpty()) {
+    set_payment_status("请先设置房间", 0xDC2626);
+    return false;
+  }
+  if (!payment_guard::valid_amount(cents)) {
+    set_payment_status("请输入有效金额 0.01 - 100000.00 元", 0xDC2626);
+    return false;
+  }
+  if (!wifi_ready()) {
+    set_payment_status("请先连接 WiFi", 0xDC2626);
+    return false;
+  }
+  const uint32_t wait = electricity_payment_cooldown_seconds();
+  if (wait) {
+    char text[96];
+    snprintf(text, sizeof(text), "请勿重复申请，%lu s 后重试",
+             static_cast<unsigned long>(wait));
+    set_payment_status(text, 0xB45309);
+    return false;
+  }
+  if (electricity_is_fetching() || electricity_is_location_querying()) {
+    set_payment_status("查询中，请稍后重试", 0xB45309);
+    return false;
+  }
+  return true;
+}
+
+void request_payment(ElectricityPaymentMethod method, uint32_t cents) {
+  if (!ready_to_pay(cents)) return;
+  cached_payment_method = method;
+  cached_payment_amount_cents = cents;
+  cached_payment_room_id = electricity_room.room_id;
+  // Record the attempt before the worker can submit. A reset at any later
+  // point leaves a warning rather than a second automatic order.
+  if (!persist_payment_order()) {
+    reset_order_ui();
+    set_payment_status("订单保存失败，未申请支付", 0xDC2626);
+    return;
+  }
   if (!electricity_start_payment(method, cents)) {
-    set_payment_status("无法启动支付请求，请稍后重试", 0xDC2626);
+    clear_persisted_payment_order();
+    reset_order_ui();
+    set_payment_status("平台正忙，请稍后重试", 0xDC2626);
     return;
   }
   local_payment_stage = LocalPaymentStage::kRequesting;
-  render_payment_view();
   set_payment_busy(true);
-  set_payment_status("正在向学校与安心付申请二维码…", 0x0369A1);
-  Serial.printf("[payment] requesting %s QR for %lu cents\n",
-                method == ElectricityPaymentMethod::kWechat ? "WeChat"
-                                                             : "Alipay",
-                static_cast<unsigned long>(cents));
+  render_payment_view();
+}
+
+void receive_payment(const ElectricityPaymentResult &result) {
+  if (local_payment_stage != LocalPaymentStage::kRequesting) return;
+  set_payment_busy(false);
+  if (!result.success && !result.order_uncertain) {
+    clear_persisted_payment_order();
+    reset_order_ui();
+    set_payment_status("申请失败，请检查网络与账号", 0xDC2626);
+    return;
+  }
+  if (cached_payment_room_id != result.room_id ||
+      result.method != cached_payment_method || result.amount_cents != cached_payment_amount_cents ||
+      !payment_guard::valid_order(result.order_id) || result.created_at <= 1700000000ULL) {
+    // Keep the pre-submit warning. Do not disclose server HTML or identifiers.
+    electricity_cancel_payment_monitor();
+    local_payment_stage = LocalPaymentStage::kUncertain;
+    render_payment_view();
+    return;
+  }
+  cached_payment_created_at = result.created_at;
+  cached_payment_balance_before_yuan = result.balance_before_yuan;
+  cached_payment_order_id = result.order_id;
+  // Creation succeeded but obtaining the QR may have timed out. Preserve
+  // the validated order for an explicit, read-only verification.
+  if (!result.success || !result.qr_text[0]) {
+    electricity_cancel_payment_monitor();
+    local_payment_stage = LocalPaymentStage::kInterrupted;
+    payment_storage_failed = !persist_payment_order();
+    render_payment_view();
+    return;
+  }
+  cached_payment_qr = result.qr_text;
+  payment_qr_received_ms = millis();
+  payment_qr_encoded = false;
+  local_payment_stage = LocalPaymentStage::kWaiting;
+  payment_storage_failed = !persist_payment_order();
+  render_payment_view();
+  show_payment_qr_overlay();
+}
+
+void receive_payment_status(const ElectricityPaymentStatus &status) {
+  using Stage = LocalPaymentStage;
+  using State = ElectricityPaymentState;
+  if (!payment_order_is_active() || cached_payment_order_id.isEmpty() ||
+      cached_payment_room_id != status.room_id ||
+      cached_payment_room_id != electricity_room.room_id ||
+      cached_payment_order_id != status.order_id ||
+      status.method != cached_payment_method ||
+      status.amount_cents != cached_payment_amount_cents ||
+      status.created_at != cached_payment_created_at) return;
+  const Stage previous = local_payment_stage;
+  const bool paid_before = cached_payment_channel_confirmed;
+  const bool checking = payment_check_pending;
+  payment_check_pending = false;
+  cached_payment_channel_confirmed |= status.channel_confirmed;
+  switch (status.state) {
+    case State::kCredited:
+      cached_payment_channel_confirmed = true;
+      local_payment_stage = Stage::kCredited;
+      electricity_refresh.after_credit(millis());
+      break;
+    case State::kChannelPaid:
+      cached_payment_channel_confirmed = true;
+      local_payment_stage = Stage::kChannelPaid;
+      break;
+    case State::kConfirmationPaused:
+      cached_payment_channel_confirmed = true;
+      local_payment_stage = Stage::kConfirmationPaused;
+      break;
+    case State::kVerificationPaused:
+      local_payment_stage = cached_payment_channel_confirmed ?
+          Stage::kConfirmationPaused : Stage::kInterrupted;
+      break;
+    case State::kExpired:
+      local_payment_stage = cached_payment_channel_confirmed ?
+          Stage::kConfirmationPaused : Stage::kExpired;
+      break;
+    case State::kWaitingForPayment:
+      if (!cached_payment_channel_confirmed) local_payment_stage = Stage::kWaiting;
+      break;
+    case State::kQueryWarning:
+      // A warning is emitted while the worker is still retrying. Only a
+      // terminal pause should offer a manual check.
+      local_payment_stage = Stage::kWarning;
+      break;
+  }
+  if (previous == local_payment_stage && paid_before == cached_payment_channel_confirmed &&
+      !checking) return;
+  if (!payment_qr_available()) {
+    close_payment_qr_overlay();
+    cached_payment_qr = "";
+    payment_qr_encoded = false;
+  }
+  if (!payment_order_is_active()) {
+    payment_storage_failed = !clear_persisted_payment_order();
+  } else if (!paid_before && cached_payment_channel_confirmed) {
+    payment_storage_failed = !persist_payment_order();
+  }
+  if (payment_dialog_stage != local_payment_stage) dismiss_payment_dialog();
+  render_payment_view();
 }
 
 void poll_payment() {
   if (payment_cancel_pending && !electricity_is_payment_running()) {
     payment_cancel_pending = false;
     set_payment_busy(false);
-    set_payment_status("旧订单监控已停止，可以发起新的缴费", 0x64748B);
+    set_payment_status("已停止查询，请先核对原订单", 0xB45309);
   }
-
   ElectricityPaymentResult result{};
-  if (electricity_take_payment_result(&result)) {
-    set_payment_busy(false);
-    if (!result.success) {
-      payment_recovery_pending = false;
-      if (payment_stage_before_new_request == LocalPaymentStage::kCredited) {
-        local_payment_stage = LocalPaymentStage::kCredited;
-      } else if (cached_payment_channel_confirmed &&
-                 cached_payment_amount_cents >= 1 &&
-                 !cached_payment_order_id.isEmpty()) {
-        local_payment_stage = LocalPaymentStage::kConfirmationPaused;
-      } else if (cached_payment_amount_cents >= 1 &&
-                 cached_payment_created_at > 0) {
-        local_payment_stage = LocalPaymentStage::kExpired;
-      } else {
-        local_payment_stage = LocalPaymentStage::kNone;
-      }
-      persist_payment_order();
-      render_payment_view();
-      String status = "申请二维码失败 · ";
-      status += result.error;
-      set_payment_status(status.c_str(), 0xDC2626);
-      Serial.printf("[payment] failed: %s\n", result.error);
-    } else {
-      cached_payment_method = result.method;
-      cached_payment_amount_cents = result.amount_cents;
-      cached_payment_created_at = result.created_at;
-      cached_payment_balance_before_yuan = result.balance_before_yuan;
-      cached_payment_order_id = result.order_id;
-      cached_payment_qr = result.qr_text;
-      cached_payment_channel_confirmed = false;
-      payment_recovery_pending = false;
-      payment_stage_before_new_request = LocalPaymentStage::kNone;
-      local_payment_stage = LocalPaymentStage::kWaiting;
-      persist_payment_order();
-      render_payment_view();
-      show_payment_qr_overlay();
-      Serial.printf("[payment] order=%s QR length=%u\n",
-                    cached_payment_order_id.c_str(),
-                    static_cast<unsigned>(cached_payment_qr.length()));
-    }
-  }
+  if (electricity_take_payment_result(&result)) receive_payment(result);
+  ElectricityPaymentStatus status{};
+  if (electricity_take_payment_status(&status)) receive_payment_status(status);
 
-  ElectricityPaymentStatus payment_status{};
-  if (electricity_take_payment_status(&payment_status)) {
-    if (payment_status.amount_cents != cached_payment_amount_cents ||
-        payment_status.method != cached_payment_method ||
-        payment_status.created_at != cached_payment_created_at ||
-        (!cached_payment_order_id.isEmpty() &&
-         strcmp(payment_status.order_id,
-                cached_payment_order_id.c_str()) != 0)) {
-      Serial.printf("[payment] ignored stale status order=%s created=%llu\n",
-                    payment_status.order_id,
-                    static_cast<unsigned long long>(payment_status.created_at));
-      return;
-    }
-    const bool overlay_was_visible = payment_qr_overlay != nullptr &&
-        !lv_obj_has_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN);
-    if (payment_status.state == ElectricityPaymentState::kWaitingForPayment) {
-      if (local_payment_stage == LocalPaymentStage::kWarning) {
-        restore_payment_stage_after_warning();
-      } else {
-        local_payment_stage = LocalPaymentStage::kWaiting;
-      }
-    } else if (payment_status.state ==
-               ElectricityPaymentState::kChannelPaid) {
-      local_payment_stage = LocalPaymentStage::kChannelPaid;
-      cached_payment_channel_confirmed = true;
-      close_payment_qr_overlay();
-    } else if (payment_status.state == ElectricityPaymentState::kCredited) {
-      local_payment_stage = LocalPaymentStage::kCredited;
-      cached_payment_channel_confirmed = true;
-      close_payment_qr_overlay();
-      // Restore an unfinished payment first. Both tasks log in to the same
-      // school API; starting them together triggers its HTTP 429 limiter.
-      if (!payment_recovery_pending) electricity_refresh_pending = true;
-    } else if (payment_status.state == ElectricityPaymentState::kExpired) {
-      local_payment_stage = LocalPaymentStage::kExpired;
-    } else if (payment_status.state ==
-               ElectricityPaymentState::kConfirmationPaused) {
-      local_payment_stage = LocalPaymentStage::kConfirmationPaused;
-      cached_payment_channel_confirmed = true;
-    } else if (payment_status.state ==
-               ElectricityPaymentState::kVerificationPaused) {
-      local_payment_stage = LocalPaymentStage::kInterrupted;
-      cached_payment_channel_confirmed = false;
-    } else {
-      local_payment_stage = LocalPaymentStage::kWarning;
-    }
-    persist_payment_order();
-    render_payment_view();
-    if (overlay_was_visible &&
-        payment_status.state != ElectricityPaymentState::kChannelPaid &&
-        payment_status.state != ElectricityPaymentState::kCredited) {
-      show_payment_qr_overlay();
-    }
-    Serial.printf("[payment] status=%u message=%s\n",
-                  static_cast<unsigned>(payment_status.state),
-                  payment_status.message);
-  }
-
-  if (payment_recovery_pending && WiFi.status() == WL_CONNECTED &&
-      !electricity_is_payment_running()) {
+  if (payment_recovery_pending && wifi_ready() && !electricity_is_payment_running()) {
     payment_recovery_pending = false;
-    if (!electricity_start_payment_recovery(
-            cached_payment_method, cached_payment_amount_cents,
-            cached_payment_created_at, cached_payment_order_id.c_str(),
-            cached_payment_balance_before_yuan)) {
-      payment_recovery_pending = true;
+    if (electricity_start_payment_recovery(
+          cached_payment_method, cached_payment_amount_cents, cached_payment_created_at,
+          cached_payment_order_id.c_str(), cached_payment_room_id.c_str(),
+          cached_payment_balance_before_yuan, true)) {
+      payment_check_pending = true;
+      local_payment_stage = LocalPaymentStage::kRecovering;
+      dismiss_payment_dialog();
     }
+    render_payment_view();
   }
-
-  if (millis() - payment_last_ui_tick_ms >= 1000) {
-    payment_last_ui_tick_ms = millis();
-    if (payment_qr_overlay != nullptr &&
-        !lv_obj_has_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN) &&
-        local_payment_stage == LocalPaymentStage::kWaiting) {
-      show_payment_qr_overlay();
-    }
-    if (local_payment_stage == LocalPaymentStage::kConfirmationPaused &&
-        !electricity_is_payment_running()) {
-      render_payment_view();
-    }
+  const uint32_t now = millis();
+  if (now - payment_last_ui_tick_ms < 1000) return;
+  payment_last_ui_tick_ms = now;
+  if (!cached_payment_qr.isEmpty() && !payment_qr_available()) {
+    // Hide a stale code even when the network request polling it is stuck.
+    close_payment_qr_overlay();
+    cached_payment_qr = "";
+    payment_qr_encoded = false;
+    render_payment_view();
+    lv_label_set_text(payment_order_hint, "二维码已过期，请核对原订单");
+  } else if (payment_qr_overlay && !lv_obj_has_flag(payment_qr_overlay, LV_OBJ_FLAG_HIDDEN)) {
+    update_payment_countdown();
   }
 }
 
@@ -1118,11 +1200,11 @@ void style_chip(lv_obj_t *chip, const char *text, uint32_t foreground,
 
 void refresh_wifi_indicators() {
   lv_obj_t *chips[] = {main_wifi_chip, settings_wifi_chip};
-  const bool connected = WiFi.status() == WL_CONNECTED;
+  const bool connected = wifi_ready();
   for (lv_obj_t *chip : chips) {
     if (connected) {
       style_chip(chip, "WiFi 在线", kThemeSuccess, 0x14532D);
-    } else if (connection_state == ConnectionState::kConnecting) {
+    } else if (wifi_recovery.connecting()) {
       style_chip(chip, "正在连接", kThemeInfo, 0x0C4A6E);
     } else {
       style_chip(chip, "WiFi 离线", kThemeTextMuted, kThemePressed);
@@ -1158,9 +1240,14 @@ void set_wifi_status(const String &text, uint32_t foreground,
   }
 }
 
-void set_wifi_busy(bool busy) {
-  set_button_enabled(scan_button, !busy && !scan_running);
-  set_button_enabled(connect_button, !busy);
+void refresh_wifi_controls() {
+  // Manual actions can interrupt background retries. Freeze the form only
+  // while a requested scan or a manual connection is actually in progress.
+  const bool editable = !scan_running && !save_pending_credentials;
+  set_button_enabled(scan_button, editable);
+  set_button_enabled(network_dropdown, editable && scanned_count);
+  set_button_enabled(password_input, editable && scanned_count);
+  set_button_enabled(connect_button, editable && scanned_count);
 }
 
 bool keyboard_is_visible() {
@@ -1178,6 +1265,8 @@ void hide_keyboard() {
 }
 
 void show_keyboard() {
+  if (scan_running || save_pending_credentials || !scanned_count) return;
+  keyboard_dismiss_requested = false;
   // Recreating a previously hidden keyboard avoids stale layout state in the
   // vendor LVGL 8.3 snapshot. The top layer keeps it fixed at the bottom while
   // the settings page stays fixed underneath it.
@@ -1224,6 +1313,30 @@ int find_scanned_ssid(const String &ssid) {
   return -1;
 }
 
+void update_password_field(bool reset = false) {
+  const uint16_t selected = lv_dropdown_get_selected(network_dropdown);
+  const String ssid = selected < scanned_count ? scanned_ssids[selected] : String();
+  if (reset || password_ssid != ssid) {
+    lv_textarea_set_text(password_input, "");
+    password_ssid = ssid;
+  }
+  // Never preload the stored secret into LVGL. A blank field reuses it
+  // only when the exact original SSID is selected.
+  const bool reuse = !ssid.isEmpty() && ssid == saved_ssid &&
+                     !saved_password.isEmpty();
+  lv_textarea_set_placeholder_text(
+      password_input,
+      reuse ? (wifi_saved_to_flash ? "已保存密码，留空使用" : "留空使用当前密码")
+            : "输入密码；开放网络可留空");
+}
+
+void network_changed_event(lv_event_t *event) {
+  if (lv_event_get_code(event) == LV_EVENT_VALUE_CHANGED) {
+    hide_keyboard();
+    update_password_field();
+  }
+}
+
 void set_dropdown_to_saved_network() {
   if (saved_ssid.isEmpty()) {
     lv_dropdown_set_options(network_dropdown, "请先扫描附近网络");
@@ -1236,20 +1349,28 @@ void set_dropdown_to_saved_network() {
   const String display_name = sanitized_ssid(saved_ssid);
   lv_dropdown_set_options(network_dropdown, display_name.c_str());
   lv_dropdown_set_selected(network_dropdown, 0);
+  update_password_field(true);
 }
 
-void save_wifi_credentials() {
+// Both values must commit together; separate putString calls can leave the
+// previous password paired with a new SSID after a power loss.
+struct WifiNetworkV1 {
+  char ssid[33];
+  char password[65];
+};
+
+bool save_wifi_credentials() {
+  WifiNetworkV1 network{};
+  if (saved_ssid.isEmpty() || saved_ssid.length() >= sizeof(network.ssid) ||
+      saved_password.length() >= sizeof(network.password)) return false;
+  memcpy(network.ssid, saved_ssid.c_str(), saved_ssid.length());
+  memcpy(network.password, saved_password.c_str(), saved_password.length());
   Preferences preferences;
-  if (!preferences.begin("wifi_config", false)) {
-    Serial.println("[wifi] failed to open NVS namespace");
-    return;
-  }
-  preferences.putString("ssid", pending_ssid);
-  preferences.putString("password", pending_password);
+  if (!preferences.begin("wifi_config", false)) return false;
+  const bool stored =
+      preferences.putBytes("network_v1", &network, sizeof(network)) == sizeof(network);
   preferences.end();
-  saved_ssid = pending_ssid;
-  saved_password = pending_password;
-  Serial.println("[wifi] credentials stored in NVS");
+  return stored;
 }
 
 void load_wifi_credentials() {
@@ -1257,34 +1378,67 @@ void load_wifi_credentials() {
   if (!preferences.begin("wifi_config", true)) {
     return;
   }
-  saved_ssid = preferences.getString("ssid", "");
-  saved_password = preferences.getString("password", "");
+  WifiNetworkV1 network{};
+  if (preferences.isKey("network_v1") &&
+      preferences.getBytes("network_v1", &network, sizeof(network)) == sizeof(network) &&
+      network.ssid[0] && !network.ssid[sizeof(network.ssid) - 1] &&
+      !network.password[sizeof(network.password) - 1]) {
+    saved_ssid = network.ssid;
+    saved_password = network.password;
+  } else {
+    // Upgrades read the legacy keys without rewriting flash at boot.
+    saved_ssid = preferences.getString("ssid", "");
+    saved_password = preferences.getString("password", "");
+  }
   preferences.end();
+}
+
+void show_connected_network() {
+  // A failed manual join may have fallen back to the saved network while
+  // the form still shows the network that the user is trying to configure.
+  const String network = "已连接  " + sanitized_ssid(saved_ssid);
+  if (wifi_saved_to_flash) {
+    set_wifi_status(network + "\nIP: " + WiFi.localIP().toString(), 0x166534,
+                    0xDCFCE7);
+  } else {
+    set_wifi_status(network + "\n保存失败，请重试", 0x92400E, 0xFEF3C7);
+  }
 }
 
 void start_connection(const String &ssid, const String &password,
                       bool save_credentials) {
+  if (scan_running || save_pending_credentials) return;
   if (ssid.isEmpty()) {
     set_wifi_status("请选择一个 WiFi 网络", 0x991B1B, 0xFEE2E2);
     return;
   }
+  if (ssid.length() > 32 || password.length() > 64) {
+    set_wifi_status("请检查网络和密码", 0x991B1B, 0xFEE2E2);
+    return;
+  }
 
-  hide_keyboard();
+  if (save_credentials) {
+    hide_keyboard();
+    if (wifi_ready() && ssid == saved_ssid && password == saved_password) {
+      if (!wifi_saved_to_flash) wifi_saved_to_flash = save_wifi_credentials();
+      update_password_field(true);
+      show_connected_network();
+      return;
+    }
+    if (electricity_display_has_data) set_balance_status("离线数据", true);
+  }
   pending_ssid = ssid;
   pending_password = password;
   save_pending_credentials = save_credentials;
-  connection_state = ConnectionState::kConnecting;
-  connection_started_at = millis();
-
+  // After a radio reset allow STA_START / disconnect events to settle
+  // before begin() can inspect a previous connection's status.
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
   WiFi.disconnect(false, false);
-  WiFi.begin(pending_ssid.c_str(), pending_password.c_str());
+  wifi_recovery.start(millis(), save_credentials);
 
   refresh_wifi_indicators();
-  set_wifi_status("正在连接  " + pending_ssid, 0x075985, 0xE0F2FE);
-  set_wifi_busy(true);
-  Serial.printf("[wifi] connecting to '%s'\n", pending_ssid.c_str());
+  refresh_wifi_controls();
+  set_wifi_status("正在连接  " + sanitized_ssid(pending_ssid), 0x075985, 0xE0F2FE);
 }
 
 void connect_selected_network() {
@@ -1293,39 +1447,47 @@ void connect_selected_network() {
     return;
   }
 
-  uint16_t selected = lv_dropdown_get_selected(network_dropdown);
-  if (selected >= scanned_count) {
-    selected = 0;
+  const uint16_t selected = lv_dropdown_get_selected(network_dropdown);
+  if (selected >= scanned_count || password_ssid != scanned_ssids[selected]) {
+    update_password_field(true);
+    set_wifi_status("请重新选择网络", 0x92400E, 0xFEF3C7);
+    return;
   }
-  start_connection(scanned_ssids[selected], lv_textarea_get_text(password_input),
-                   true);
+  const String &ssid = scanned_ssids[selected];
+  const char *entered = lv_textarea_get_text(password_input);
+  if (!entered) return;
+  const bool reuse = !*entered && ssid == saved_ssid;
+  start_connection(ssid, reuse ? saved_password.c_str() : entered, true);
 }
 
 void start_scan() {
-  if (scan_running) {
-    return;
-  }
+  if (scan_running || save_pending_credentials) return;
 
   hide_keyboard();
-  WiFi.mode(WIFI_STA);
-  WiFi.scanDelete();
-  const int result = WiFi.scanNetworks(true, true);
-  if (result == WIFI_SCAN_FAILED) {
-    set_wifi_status("扫描启动失败，请重试", 0x991B1B, 0xFEE2E2);
-    return;
+  if (lv_dropdown_is_open(network_dropdown)) lv_dropdown_close(network_dropdown);
+  if (wifi_recovery.connecting()) {
+    WiFi.disconnect(false, false);
+    wifi_recovery.pause_for_scan(millis());
+    refresh_wifi_indicators();
   }
-
+  // Let the disconnect settle before requesting a scan, without delay().
   scan_running = true;
+  scan_start_pending = true;
   scan_started_at = millis();
-  set_button_enabled(scan_button, false);
+  refresh_wifi_controls();
   set_wifi_status("正在扫描附近 WiFi…", 0x075985, 0xE0F2FE);
-  Serial.println("[wifi] asynchronous scan started");
 }
 
 void finish_scan(int network_count) {
   scan_running = false;
   scanned_count = 0;
   String options;
+
+  // Keep a hidden or temporarily unavailable saved network selectable.
+  if (!saved_ssid.isEmpty()) {
+    scanned_ssids[scanned_count++] = saved_ssid;
+    options = sanitized_ssid(saved_ssid);
+  }
 
   for (int i = 0; i < network_count && scanned_count < kMaxNetworks; ++i) {
     const String ssid = WiFi.SSID(i);
@@ -1345,61 +1507,112 @@ void finish_scan(int network_count) {
     set_wifi_status("未发现网络，请靠近路由器重试", 0x92400E, 0xFEF3C7);
   } else {
     lv_dropdown_set_options(network_dropdown, options.c_str());
-    const int saved_index = find_scanned_ssid(saved_ssid);
-    if (saved_index >= 0) {
-      lv_dropdown_set_selected(network_dropdown, saved_index);
-    }
+    const int previous = find_scanned_ssid(password_ssid);
+    lv_dropdown_set_selected(network_dropdown, previous < 0 ? 0 : previous);
     set_wifi_status("扫描完成，请选择网络并输入密码", 0x334155, 0xE8ECF1);
   }
 
+  update_password_field();
   WiFi.scanDelete();
-  set_button_enabled(scan_button, true);
-  set_button_enabled(connect_button, true);
-  Serial.printf("[wifi] scan complete: %u unique networks\n", scanned_count);
+  refresh_wifi_controls();
+}
+
+bool station_matches(const String &ssid) {
+  // The driver's status can outlast a lost association. Verify the actual
+  // AP without allocating an Arduino String for every poll.
+  wifi_ap_record_t ap{};
+  if (ssid.isEmpty() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
+      ssid != reinterpret_cast<const char *>(ap.ssid)) {
+    return false;
+  }
+  const uint32_t ip = static_cast<uint32_t>(WiFi.localIP());
+  return ip != 0 && ip != UINT32_MAX;
 }
 
 void poll_wifi() {
-  if (scan_running) {
+  static uint32_t last_poll = 0;
+  const uint32_t now = millis();
+  if (now - last_poll < 200) return;
+  last_poll = now;
+
+  if (scan_start_pending) {
+    if (now - scan_started_at < 150) return;
+    scan_start_pending = false;
+    WiFi.mode(WIFI_STA);
+    WiFi.scanDelete();
+    if (WiFi.scanNetworks(true, true) == WIFI_SCAN_FAILED) {
+      scan_running = false;
+      refresh_wifi_controls();
+      set_wifi_status("扫描启动失败，请重试", 0x991B1B, 0xFEE2E2);
+    }
+  } else if (scan_running) {
     const int result = WiFi.scanComplete();
     if (result >= 0) {
       finish_scan(result);
     } else if (result == WIFI_SCAN_FAILED ||
-               millis() - scan_started_at > 20000) {
+               now - scan_started_at >= WifiRecovery::kScanTimeoutMs) {
       scan_running = false;
+      esp_wifi_scan_stop();
       WiFi.scanDelete();
-      set_button_enabled(scan_button, true);
+      refresh_wifi_controls();
       set_wifi_status("扫描超时，请重试", 0x991B1B, 0xFEE2E2);
     }
   }
 
-  if (connection_state == ConnectionState::kConnecting) {
-    if (WiFi.status() == WL_CONNECTED) {
-      connection_state = ConnectionState::kConnected;
+  const bool linked = WiFi.status() == WL_CONNECTED;
+  const String &expected = wifi_recovery.connecting() ? pending_ssid : saved_ssid;
+  using Action = WifiRecovery::Action;
+  const Action action = wifi_recovery.poll(
+      now, linked, linked && station_matches(expected), scan_running,
+      !saved_ssid.isEmpty());
+  switch (action) {
+    case Action::kNone:
+      return;
+    case Action::kRetry:
+      start_connection(saved_ssid, saved_password, false);
+      return;
+    case Action::kJoin:
+      // begin() starts an asynchronous join. Its return value can still
+      // reflect the last attempt, so use the same deadline through DHCP.
+      WiFi.begin(pending_ssid.c_str(), pending_password.c_str());
+      return;
+    case Action::kOnline: {
       if (save_pending_credentials) {
-        save_wifi_credentials();
+        if (!wifi_saved_to_flash || saved_ssid != pending_ssid ||
+            saved_password != pending_password) {
+          saved_ssid = pending_ssid;
+          saved_password = pending_password;
+          wifi_saved_to_flash = save_wifi_credentials();
+        }
+        save_pending_credentials = false;
+        update_password_field(true);
       }
-      save_pending_credentials = false;
-      set_wifi_status("连接成功  IP: " + WiFi.localIP().toString(), 0x166534,
-                      0xDCFCE7);
-      set_wifi_busy(false);
-      Serial.printf("[wifi] connected, IP=%s RSSI=%d dBm\n",
-                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
-      electricity_refresh_pending = true;
-    } else if (millis() - connection_started_at >= kConnectTimeoutMs) {
-      connection_state = ConnectionState::kFailed;
-      save_pending_credentials = false;
-      WiFi.disconnect(false, false);
-      set_wifi_status("连接失败，请检查密码后重试", 0x991B1B, 0xFEE2E2);
-      set_wifi_busy(false);
-      Serial.println("[wifi] connection timed out");
+      pending_password = "";
+      if (!scan_running) show_connected_network();
+      queue_refresh_after_wifi();
+      break;
     }
+    case Action::kLost:
+      if (electricity_display_has_data) set_balance_status("离线数据", true);
+      if (!scan_running) {
+        set_wifi_status("WiFi 离线，将自动重连", 0x92400E, 0xFEF3C7);
+      }
+      break;
+    case Action::kTimeout:
+    case Action::kResetRadio:
+      save_pending_credentials = false;
+      pending_password = "";
+      WiFi.disconnect(false, false);
+      if (action == Action::kResetRadio) WiFi.mode(WIFI_OFF);
+      if (saved_ssid.isEmpty()) {
+        set_wifi_status("连接失败，请检查密码后重试", 0x991B1B, 0xFEE2E2);
+      } else {
+        set_wifi_status("连接失败，将重连已保存网络", 0x92400E, 0xFEF3C7);
+      }
+      break;
   }
-
-  const bool connected = WiFi.status() == WL_CONNECTED;
-  if (connected != wifi_was_connected) {
-    wifi_was_connected = connected;
-    refresh_wifi_indicators();
-  }
+  refresh_wifi_indicators();
+  refresh_wifi_controls();
 }
 
 void display_flush(lv_disp_drv_t *driver, const lv_area_t *area,
@@ -1520,6 +1733,8 @@ lv_obj_t *make_chip(lv_obj_t *parent, const char *text, int16_t x, int16_t y,
 }
 
 void load_screen(lv_obj_t *screen) {
+  room_screen_open = screen == electricity_room_screen;
+  if (!room_screen_open) room_requests.cancel();
   hide_keyboard();
   hide_payment_keyboard();
   close_payment_qr_overlay();
@@ -1540,6 +1755,7 @@ void show_aircon_event(lv_event_t *event) {
 
 void show_aircon_model_event(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+  if (temperature_pending) send_current_aircon_command();
   aircon_pairing_profile = aircon_profile == AirconProfile::kNone
                                ? AirconProfile::kMidea
                                : aircon_profile;
@@ -1551,10 +1767,6 @@ void show_aircon_model_event(lv_event_t *event) {
 void show_electricity_event(lv_event_t *event) {
   if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
     load_screen(electricity_screen);
-    if (!electricity_has_live_data && WiFi.status() == WL_CONNECTED &&
-        !electricity_is_fetching()) {
-      electricity_refresh_pending = true;
-    }
   }
 }
 
@@ -1569,6 +1781,10 @@ void show_settings_event(lv_event_t *event) {
 
 void refresh_electricity_event(lv_event_t *event) {
   if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
+    if (electricity_room.room_id.isEmpty()) {
+      show_electricity_room_event(event);
+      return;
+    }
     request_electricity_refresh();
   }
 }
@@ -1664,10 +1880,9 @@ void render_aircon_view() {
 
 void aircon_pair_test_event(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
-  aircon_power = true;
-  aircon_mode = AirconMode::kCool;
-  aircon_temperature = 26;
-  send_aircon_state(aircon_pairing_profile);
+  // A test is a separate command. Leaving without confirmation must not
+  // alter the previously selected remote's mode, target or power state.
+  send_aircon_state(aircon_pairing_profile, AirconMode::kCool, 26, true);
   aircon_pairing_test_sent = true;
   render_aircon_view();
 }
@@ -1687,11 +1902,14 @@ void aircon_pair_confirm_event(lv_event_t *event) {
       !aircon_pairing_test_sent) {
     return;
   }
+  if (!save_aircon_settings(aircon_pairing_profile, AirconMode::kCool, 26, true)) {
+    lv_label_set_text(aircon_pairing_status_label, "保存失败，请重试");
+    return;
+  }
   aircon_profile = aircon_pairing_profile;
   aircon_power = true;
   aircon_mode = AirconMode::kCool;
   aircon_temperature = 26;
-  save_aircon_settings();
   render_aircon_view();
   load_screen(aircon_screen);
 }
@@ -1710,8 +1928,7 @@ void aircon_power_command_event(lv_event_t *event) {
   lv_event_stop_bubbling(event);
   aircon_power = reinterpret_cast<uintptr_t>(
                      lv_event_get_user_data(event)) != 0;
-  send_aircon_state(aircon_profile);
-  save_aircon_settings();
+  send_current_aircon_command();
   render_aircon_view();
 }
 
@@ -1723,8 +1940,7 @@ void aircon_mode_event(lv_event_t *event) {
   aircon_mode = static_cast<AirconMode>(
       reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
   aircon_power = true;
-  send_aircon_state(aircon_profile);
-  save_aircon_settings();
+  send_current_aircon_command();
   render_aircon_view();
 }
 
@@ -1735,10 +1951,14 @@ void aircon_temperature_event(lv_event_t *event) {
   }
   const int8_t delta = static_cast<int8_t>(reinterpret_cast<intptr_t>(
       lv_event_get_user_data(event)));
-  aircon_temperature = static_cast<uint8_t>(
+  const uint8_t target = static_cast<uint8_t>(
       constrain(static_cast<int>(aircon_temperature) + delta, 17, 30));
-  send_aircon_state(aircon_profile);
-  save_aircon_settings();
+  if (target == aircon_temperature) return;
+  // Update the display immediately. A burst of taps needs only one full
+  // infrared frame and flash write; power and mode commands still send now.
+  aircon_temperature = target;
+  temperature_pending = true;
+  temperature_changed_at = millis();
   render_aircon_view();
 }
 
@@ -1753,208 +1973,284 @@ void set_room_save_enabled(bool enabled) {
   set_button_enabled(room_save_button, enabled);
 }
 
-String location_options(const ElectricityLocationItem *items, uint16_t count) {
-  String options;
-  size_t length = 0;
-  for (uint16_t i = 0; i < count; ++i) {
-    length += strlen(items[i].label) + (i == 0 ? 0 : 1);
-  }
-  options.reserve(length + 1);
-  for (uint16_t i = 0; i < count; ++i) {
-    if (i != 0) options += '\n';
-    options += items[i].label;
-  }
-  return options;
+using RoomLevel = ElectricityLocationLevel;
+
+uint64_t room_clock_ms() {
+  return static_cast<uint64_t>(esp_timer_get_time()) / 1000;
 }
 
-uint16_t find_location_item(const ElectricityLocationItem *items,
-                            uint16_t count, const String &id,
-                            const String &label) {
-  for (uint16_t i = 0; i < count; ++i) {
-    if ((!id.isEmpty() && id == items[i].id) ||
-        (!label.isEmpty() && label == items[i].label)) {
-      return i;
-    }
-  }
-  return 0;
+void reset_dropdown(lv_obj_t *dropdown, const char *text) {
+  if (lv_dropdown_is_open(dropdown)) lv_dropdown_close(dropdown);
+  lv_dropdown_set_options(dropdown, text);
+  lv_obj_add_state(dropdown, LV_STATE_DISABLED);
 }
 
-void set_location_dropdown(lv_obj_t *dropdown,
-                           const ElectricityLocationItem *items,
-                           uint16_t count, uint16_t selected) {
-  if (dropdown == nullptr) return;
-  if (count == 0) {
-    lv_dropdown_set_options(dropdown, "暂无选项");
-    lv_obj_add_state(dropdown, LV_STATE_DISABLED);
+void clear_numbers() {
+  room_requests.cancel();
+  room_number_items = nullptr;
+  room_number_count = 0;
+  pending_room.room_name = "";
+  pending_room.room_id = "";
+  reset_dropdown(room_number_dropdown, "请先选择楼层");
+  set_room_save_enabled(false);
+}
+
+void clear_floors() {
+  clear_numbers();
+  room_floor_count = 0;
+  pending_room.floor = 0;
+  reset_dropdown(room_floor_dropdown, "请先选择建筑");
+}
+
+void clear_buildings() {
+  clear_floors();
+  room_building_items = nullptr;
+  room_building_count = 0;
+  pending_room.building_name = "";
+  pending_room.building_id = "";
+  reset_dropdown(room_building_dropdown, "请先选择区域");
+}
+
+// Offset by one to keep "请选择" available. Never select the first real
+// room just because a stored ID disappeared from the school's list.
+uint16_t fill_location_dropdown(lv_obj_t *dropdown,
+                                const ElectricityLocationResult &list,
+                                const String &id) {
+  constexpr char prompt[] = "请选择";
+  size_t length = sizeof(prompt) - 1;
+  for (uint16_t i = 0; i < list.count; ++i) length += 1 + strlen(list.items[i].label);
+  char *options = rooms::dropdown_text(list.level);
+  if (length > rooms::kTextLimit || !options) {
+    set_room_status("读取失败，请稍后刷新", kThemeDanger);
+    return UINT16_MAX;
+  }
+  if (lv_dropdown_is_open(dropdown)) lv_dropdown_close(dropdown);
+  memcpy(options, prompt, sizeof(prompt));
+  char *cursor = options + sizeof(prompt) - 1;
+  for (uint16_t i = 0; i < list.count; ++i) {
+    *cursor++ = '\n';
+    const size_t len = strlen(list.items[i].label);
+    memcpy(cursor, list.items[i].label, len);
+    cursor += len;
+  }
+  *cursor = '\0';
+  const uint16_t selected = rooms::selection(list.items, list.count, id.c_str());
+  lv_dropdown_set_options_static(dropdown, options);
+  lv_dropdown_set_selected(dropdown, selected);
+  lv_obj_clear_state(dropdown, LV_STATE_DISABLED);
+  return selected;
+}
+
+void queue_room_list(RoomLevel level, const char *parent = "", int16_t floor = 0,
+                     uint32_t delay_ms = 0) {
+  set_room_save_enabled(false);
+  rooms::Key key;
+  if (!key.set(level, parent, floor)) {
+    room_requests.cancel();
+    set_room_status("请完整选择区域、建筑、楼层和房间", kThemeWarning);
     return;
   }
-  const String options = location_options(items, count);
-  lv_dropdown_set_options(dropdown, options.c_str());
-  lv_dropdown_set_selected(dropdown, selected < count ? selected : count - 1);
-  lv_obj_clear_state(dropdown, LV_STATE_DISABLED);
-}
-
-void lock_room_dropdowns(bool locked) {
-  lv_obj_t *dropdowns[] = {room_area_dropdown, room_building_dropdown,
-                           room_floor_dropdown, room_number_dropdown};
-  for (lv_obj_t *dropdown : dropdowns) {
-    if (dropdown == nullptr) continue;
-    if (locked) {
-      lv_obj_add_state(dropdown, LV_STATE_DISABLED);
-    } else {
-      lv_obj_clear_state(dropdown, LV_STATE_DISABLED);
-    }
-  }
-}
-
-bool start_room_location_query(ElectricityLocationLevel level,
-                               const char *parent_id = nullptr,
-                               int16_t floor = 0) {
-  if (WiFi.status() != WL_CONNECTED) {
-    set_room_status("请先在网络设置中连接 WiFi", kThemeWarning);
-    set_room_save_enabled(false);
-    return false;
-  }
-  if (!electricity_start_location_query(level, parent_id, floor)) {
-    set_room_status(electricity_is_payment_running()
-                        ? "缴费任务进行中，暂不能更换房间"
-                        : "平台正忙，请稍后重试",
-                    kThemeWarning);
-    set_room_save_enabled(false);
-    return false;
-  }
-  lock_room_dropdowns(true);
+  room_requests.select(key, millis(), delay_ms);
   set_room_status("正在读取水电平台选项…", kThemeInfo);
-  set_room_save_enabled(false);
-  return true;
 }
 
-void build_floor_options(uint16_t building_index) {
+void request_rooms_for_selected_floor(bool user_action) {
+  reset_dropdown(room_number_dropdown, "正在读取房间…");
+  queue_room_list(RoomLevel::kRooms, pending_room.building_id.c_str(),
+                  pending_room.floor, user_action ? 180 : 0);
+}
+
+void build_floor_options(uint16_t index) {
   room_floor_count = 0;
-  if (building_index >= room_building_count) return;
-  int16_t floor = room_building_items[building_index].floor_begin;
-  const int16_t count = room_building_items[building_index].floor_count;
-  String options;
-  for (int16_t i = 0; i < count && room_floor_count < 32; ++i) {
+  const auto &building = room_building_items[index];
+  int32_t floor = building.floor_begin;
+  String options = "请选择";
+  uint8_t selected = 0;
+  for (int i = 0; i < building.floor_count && room_floor_count < 32; ++i) {
     if (floor == 0) floor = 1;
-    room_floor_values[room_floor_count++] = floor;
-    if (!options.isEmpty()) options += '\n';
+    if (floor > INT16_MAX) break;
+    room_floor_values[room_floor_count++] = static_cast<int16_t>(floor);
+    options += '\n';
     options += String(floor);
+    if (floor == pending_room.floor) selected = room_floor_count;
     ++floor;
   }
-  if (room_floor_count == 0) {
-    lv_dropdown_set_options(room_floor_dropdown, "暂无楼层");
-    lv_obj_add_state(room_floor_dropdown, LV_STATE_DISABLED);
+  if (!room_floor_count) {
+    reset_dropdown(room_floor_dropdown, "暂无楼层");
+    set_room_status("暂无楼层，请切换建筑", kThemeWarning);
     return;
   }
   lv_dropdown_set_options(room_floor_dropdown, options.c_str());
-  uint8_t selected = 0;
-  for (uint8_t i = 0; i < room_floor_count; ++i) {
-    if (room_floor_values[i] == pending_room.floor) {
-      selected = i;
-      break;
-    }
-  }
-  pending_room.floor = room_floor_values[selected];
   lv_dropdown_set_selected(room_floor_dropdown, selected);
   lv_obj_clear_state(room_floor_dropdown, LV_STATE_DISABLED);
-}
-
-void request_rooms_for_selected_floor() {
-  if (pending_room.building_id.isEmpty() || room_floor_count == 0) return;
-  room_number_count = 0;
-  lv_dropdown_set_options(room_number_dropdown, "正在读取房间…");
-  lv_obj_add_state(room_number_dropdown, LV_STATE_DISABLED);
-  start_room_location_query(ElectricityLocationLevel::kRooms,
-                            pending_room.building_id.c_str(),
-                            pending_room.floor);
+  if (selected) {
+    request_rooms_for_selected_floor(false);
+  } else {
+    clear_numbers();
+    pending_room.floor = 0;
+    set_room_status("请选择楼层", kThemeInfo);
+  }
 }
 
 void room_area_changed_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED ||
-      room_area_count == 0) {
+  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED || !room_area_count) return;
+  const uint16_t selected = lv_dropdown_get_selected(room_area_dropdown);
+  if (selected > room_area_count) return;
+  clear_buildings();
+  if (!selected) {
+    pending_room.area_id = "";
+    pending_room.area_name = "";
+    set_room_status("请选择区域", kThemeInfo);
     return;
   }
-  const uint16_t index = lv_dropdown_get_selected(room_area_dropdown);
-  if (index >= room_area_count) return;
-  pending_room.area_id = room_area_items[index].id;
-  pending_room.area_name = room_area_items[index].label;
-  pending_room.building_id = "";
-  pending_room.building_name = "";
-  pending_room.room_id = "";
-  pending_room.room_name = "";
-  lv_dropdown_set_options(room_building_dropdown, "正在读取建筑…");
-  lv_obj_add_state(room_building_dropdown, LV_STATE_DISABLED);
-  lv_dropdown_set_options(room_floor_dropdown, "请先选择建筑");
-  lv_obj_add_state(room_floor_dropdown, LV_STATE_DISABLED);
-  lv_dropdown_set_options(room_number_dropdown, "请先选择楼层");
-  lv_obj_add_state(room_number_dropdown, LV_STATE_DISABLED);
-  start_room_location_query(ElectricityLocationLevel::kBuildings,
-                            pending_room.area_id.c_str());
+  pending_room.area_id = room_area_items[selected - 1].id;
+  pending_room.area_name = room_area_items[selected - 1].label;
+  reset_dropdown(room_building_dropdown, "正在读取建筑…");
+  queue_room_list(RoomLevel::kBuildings, pending_room.area_id.c_str(), 0, 180);
 }
 
 void room_building_changed_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED ||
-      room_building_count == 0) {
+  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED || !room_building_count) return;
+  const uint16_t selected = lv_dropdown_get_selected(room_building_dropdown);
+  if (selected > room_building_count) return;
+  clear_floors();
+  if (!selected) {
+    pending_room.building_id = "";
+    pending_room.building_name = "";
+    set_room_status("请选择建筑", kThemeInfo);
     return;
   }
-  const uint16_t index = lv_dropdown_get_selected(room_building_dropdown);
-  if (index >= room_building_count) return;
-  pending_room.building_id = room_building_items[index].id;
-  pending_room.building_name = room_building_items[index].label;
-  pending_room.room_id = "";
-  pending_room.room_name = "";
-  build_floor_options(index);
-  request_rooms_for_selected_floor();
+  pending_room.building_id = room_building_items[selected - 1].id;
+  pending_room.building_name = room_building_items[selected - 1].label;
+  build_floor_options(selected - 1);
 }
 
 void room_floor_changed_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED ||
-      room_floor_count == 0) {
+  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED || !room_floor_count) return;
+  const uint16_t selected = lv_dropdown_get_selected(room_floor_dropdown);
+  if (selected > room_floor_count) return;
+  clear_numbers();
+  if (!selected) {
+    pending_room.floor = 0;
+    set_room_status("请选择楼层", kThemeInfo);
     return;
   }
-  const uint16_t index = lv_dropdown_get_selected(room_floor_dropdown);
-  if (index >= room_floor_count) return;
-  pending_room.floor = room_floor_values[index];
-  pending_room.room_id = "";
-  pending_room.room_name = "";
-  request_rooms_for_selected_floor();
+  pending_room.floor = room_floor_values[selected - 1];
+  request_rooms_for_selected_floor(true);
 }
 
-void room_number_changed_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED ||
-      room_number_count == 0) {
+void select_room_number(uint16_t selected) {
+  if (selected > room_number_count) return;
+  if (!selected) {
+    pending_room.room_id = "";
+    pending_room.room_name = "";
+    set_room_save_enabled(false);
+    set_room_status("请选择房间", kThemeInfo);
     return;
   }
-  const uint16_t index = lv_dropdown_get_selected(room_number_dropdown);
-  if (index >= room_number_count) return;
-  pending_room.room_id = room_number_items[index].id;
-  pending_room.room_name = room_number_items[index].label;
+  pending_room.room_id = room_number_items[selected - 1].id;
+  pending_room.room_name = room_number_items[selected - 1].label;
   set_room_status("选项已就绪，点击保存并查询", kThemeSuccess);
   set_room_save_enabled(true);
 }
 
+void room_number_changed_event(lv_event_t *event) {
+  if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED || !room_number_count) return;
+  select_room_number(lv_dropdown_get_selected(room_number_dropdown));
+}
+
+// Called only for a matching key. The parent remains interactive while
+// downloading children, and no LVGL object is ever touched by a worker.
+void display_room_list(ElectricityLocationResult &list) {
+  if (list.level == RoomLevel::kAreas) {
+    room_area_items = list.items;
+    room_area_count = list.count;
+    const uint16_t selected = fill_location_dropdown(room_area_dropdown, list,
+                                                     pending_room.area_id);
+    if (selected == UINT16_MAX) return;
+    if (!selected) {
+      clear_buildings();
+      pending_room.area_id = "";
+      pending_room.area_name = "";
+      set_room_status("请选择区域", kThemeInfo);
+      return;
+    }
+    pending_room.area_name = list.items[selected - 1].label;
+    queue_room_list(RoomLevel::kBuildings, pending_room.area_id.c_str());
+  } else if (list.level == RoomLevel::kBuildings) {
+    room_building_items = list.items;
+    room_building_count = list.count;
+    const uint16_t selected = fill_location_dropdown(room_building_dropdown, list,
+                                                     pending_room.building_id);
+    if (selected == UINT16_MAX) return;
+    if (!selected) {
+      clear_floors();
+      pending_room.building_id = "";
+      pending_room.building_name = "";
+      set_room_status("请选择建筑", kThemeInfo);
+      return;
+    }
+    pending_room.building_name = list.items[selected - 1].label;
+    build_floor_options(selected - 1);
+  } else {
+    room_number_items = list.items;
+    room_number_count = list.count;
+    select_room_number(fill_location_dropdown(room_number_dropdown, list,
+                                              pending_room.room_id));
+  }
+}
+
+void begin_room_edit(bool refresh) {
+  room_requests.cancel();
+  set_room_save_enabled(false);
+  room_area_count = room_building_count = room_number_count = room_floor_count = 0;
+  room_area_items = room_building_items = room_number_items = nullptr;
+  if (refresh) {
+    areas.clear();
+    buildings.clear();
+    floors.clear();
+  } else {
+    pending_room = electricity_room;
+  }
+  reset_dropdown(room_area_dropdown, pending_room.area_id.isEmpty()
+                     ? "请选择区域" : pending_room.area_name.c_str());
+  reset_dropdown(room_building_dropdown, pending_room.building_id.isEmpty()
+                     ? "请先选择区域" : pending_room.building_name.c_str());
+  reset_dropdown(room_floor_dropdown, pending_room.floor
+                     ? String(pending_room.floor).c_str() : "请先选择建筑");
+  reset_dropdown(room_number_dropdown, pending_room.room_id.isEmpty()
+                     ? "请先选择楼层" : pending_room.room_name.c_str());
+  queue_room_list(RoomLevel::kAreas);
+}
+
 void show_electricity_room_event(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
-  pending_room = electricity_room;
-  room_area_count = 0;
-  room_building_count = 0;
-  room_number_count = 0;
-  room_floor_count = 0;
-  lv_dropdown_set_options(room_area_dropdown, pending_room.area_name.c_str());
-  lv_dropdown_set_options(room_building_dropdown,
-                          pending_room.building_name.c_str());
-  lv_dropdown_set_options(room_floor_dropdown,
-                          String(pending_room.floor).c_str());
-  lv_dropdown_set_options(room_number_dropdown,
-                          pending_room.room_name.c_str());
   load_screen(electricity_room_screen);
-  start_room_location_query(ElectricityLocationLevel::kAreas);
+  begin_room_edit(false);
+}
+
+void reload_room_options_event(lv_event_t *event) {
+  if (lv_event_get_code(event) == LV_EVENT_CLICKED && !room_requests.pending) {
+    if (!wifi_ready()) {
+      set_room_status("请联网后刷新", kThemeWarning);
+      return;
+    }
+    // A failed child download shouldn't force every parent to be downloaded
+    // again. A refresh of a complete selection still bypasses the whole cache.
+    if (room_floor_count && pending_room.floor && !room_number_count) {
+      request_rooms_for_selected_floor(false);
+    } else if (room_area_count && !pending_room.area_id.isEmpty() &&
+               !room_building_count) {
+      queue_room_list(RoomLevel::kBuildings, pending_room.area_id.c_str());
+    } else {
+      begin_room_edit(true);
+    }
+  }
 }
 
 void save_electricity_room_event(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
-  if (pending_room.room_id.isEmpty()) {
+  if (room_requests.pending || !room_number_count || pending_room.room_id.isEmpty()) {
     set_room_status("请完整选择区域、建筑、楼层和房间", kThemeWarning);
     return;
   }
@@ -1962,83 +2258,97 @@ void save_electricity_room_event(lv_event_t *event) {
     set_room_status("当前缴费订单未结束，不能切换房间", kThemeWarning);
     return;
   }
-  if (!electricity_set_room_id(pending_room.room_id.c_str())) {
+  if (!electricity_can_change_room()) {
     set_room_status("查询任务尚未结束，请稍后再保存", kThemeWarning);
     return;
   }
+  const bool changed = electricity_room.room_id != pending_room.room_id ||
+                       electricity_room.area_id != pending_room.area_id ||
+                       electricity_room.building_id != pending_room.building_id ||
+                       electricity_room.floor != pending_room.floor;
+  const bool renamed = electricity_room.room_name != pending_room.room_name ||
+                       electricity_room.area_name != pending_room.area_name ||
+                       electricity_room.building_name != pending_room.building_name;
+  // Setting the room clears any queued balance. An unchanged selection
+  // must keep that result so the UI can complete its in-flight refresh.
+  if (((changed || renamed) && !save_electricity_room_settings()) ||
+      (changed && !electricity_set_room_id(pending_room.room_id.c_str()))) {
+    set_room_status("保存失败，请重试", kThemeDanger);
+    return;
+  }
   electricity_room = pending_room;
-  save_electricity_room_settings();
   refresh_electricity_room_button();
-  invalidate_electricity_cache();
-  if (WiFi.status() == WL_CONNECTED) electricity_refresh_pending = true;
+  if (changed) invalidate_electricity_cache();
   load_screen(electricity_screen);
-}
-
-void replace_location_items(ElectricityLocationItem **destination,
-                            uint16_t *destination_count,
-                            ElectricityLocationResult *result) {
-  if (*destination != nullptr) heap_caps_free(*destination);
-  *destination = result->items;
-  *destination_count = result->count;
-  result->items = nullptr;
-  result->count = 0;
+  request_electricity_refresh();
 }
 
 void poll_room_location() {
+  static uint32_t limited_since = 0;
+  static bool limited = false;
+  if (limited && millis() - limited_since >= 120000UL) limited = false;
+
   ElectricityLocationResult *result = nullptr;
-  if (!electricity_take_location_result(&result) || result == nullptr) return;
-  if (!result->success) {
-    lock_room_dropdowns(false);
-    set_room_status("平台选项读取失败，请返回后重试", kThemeDanger);
-    set_room_save_enabled(false);
-    electricity_release_location_result(result);
+  if (electricity_take_location_result(&result)) {
+    const bool current = room_requests.completed();
+    if (result && result->reason == ElectricityError::kRateLimited) {
+      limited_since = millis();
+      limited = true;
+    }
+    if (!current || !room_screen_open) {
+      electricity_release_location_result(result);
+    } else if (!result || !result->success || !result->count || !result->items ||
+               result->level != room_requests.flight.level) {
+      set_room_status(query_error_text(result ? result->reason : ElectricityError::kOther),
+                      kThemeWarning);
+      set_room_save_enabled(false);
+      electricity_release_location_result(result);
+    } else {
+      const auto &key = room_requests.flight;
+      const uint64_t now = room_clock_ms();
+      switch (key.level) {
+        case RoomLevel::kAreas: areas.put(key, result, now); break;
+        case RoomLevel::kBuildings: buildings.put(key, result, now); break;
+        case RoomLevel::kRooms: floors.put(key, result, now); break;
+      }
+      display_room_list(*result);
+    }
+  }
+
+  if (!room_screen_open || !room_requests.pending) return;
+  const auto &key = room_requests.wanted;
+  // A warm reopen can consume all three cached lists in consecutive UI ticks.
+  // Cache hits don't need Wi-Fi or the API semaphore.
+  const uint64_t now = room_clock_ms();
+  ElectricityLocationResult *cached = nullptr;
+  switch (key.level) {
+    case RoomLevel::kAreas: cached = areas.find(key, now); break;
+    case RoomLevel::kBuildings: cached = buildings.find(key, now); break;
+    case RoomLevel::kRooms: cached = floors.find(key, now); break;
+  }
+  if (cached) {
+    room_requests.cancel();
+    display_room_list(*cached);
     return;
   }
 
-  if (result->level == ElectricityLocationLevel::kAreas) {
-    replace_location_items(&room_area_items, &room_area_count, result);
-    const uint16_t selected = find_location_item(
-        room_area_items, room_area_count, pending_room.area_id,
-        pending_room.area_name);
-    set_location_dropdown(room_area_dropdown, room_area_items, room_area_count,
-                          selected);
-    pending_room.area_id = room_area_items[selected].id;
-    pending_room.area_name = room_area_items[selected].label;
-    lv_dropdown_set_options(room_building_dropdown, "正在读取建筑…");
-    lv_obj_add_state(room_building_dropdown, LV_STATE_DISABLED);
-    electricity_release_location_result(result);
-    start_room_location_query(ElectricityLocationLevel::kBuildings,
-                              pending_room.area_id.c_str());
+  if (!room_requests.ready(millis())) return;
+  if (limited || !wifi_ready() || electricity_is_payment_running()) {
+    set_room_status(limited ? "平台正忙，请稍后刷新" :
+                   !wifi_ready() ? "请联网后刷新" : "缴费任务进行中，暂不能更换房间",
+                   kThemeWarning);
+    room_requests.cancel();
     return;
   }
-
-  if (result->level == ElectricityLocationLevel::kBuildings) {
-    replace_location_items(&room_building_items, &room_building_count, result);
-    const uint16_t selected = find_location_item(
-        room_building_items, room_building_count, pending_room.building_id,
-        pending_room.building_name);
-    set_location_dropdown(room_building_dropdown, room_building_items,
-                          room_building_count, selected);
-    pending_room.building_id = room_building_items[selected].id;
-    pending_room.building_name = room_building_items[selected].label;
-    build_floor_options(selected);
-    electricity_release_location_result(result);
-    request_rooms_for_selected_floor();
+  // An already running balance fetch may finish while the panel is opening.
+  // Keep the latest selection queued until it gives up the school API.
+  if (electricity_is_fetching() || electricity_is_location_querying()) return;
+  if (!electricity_start_location_query(key.level, key.parent, key.floor)) {
+    room_requests.cancel();
+    set_room_status("平台正忙，请稍后刷新", kThemeWarning);
     return;
   }
-
-  replace_location_items(&room_number_items, &room_number_count, result);
-  const uint16_t selected = find_location_item(
-      room_number_items, room_number_count, pending_room.room_id,
-      pending_room.room_name);
-  set_location_dropdown(room_number_dropdown, room_number_items,
-                        room_number_count, selected);
-  pending_room.room_id = room_number_items[selected].id;
-  pending_room.room_name = room_number_items[selected].label;
-  electricity_release_location_result(result);
-  lock_room_dropdowns(false);
-  set_room_status("选项已就绪，点击保存并查询", kThemeSuccess);
-  set_room_save_enabled(true);
+  room_requests.started();
 }
 
 void scan_event(lv_event_t *event) {
@@ -2085,79 +2395,86 @@ void payment_keyboard_event(lv_event_t *event) {
   }
 }
 
+void open_payment_dialog(PaymentDialog action, const char *title,
+                         const char *body, const char *button) {
+  payment_dialog = action;
+  payment_dialog_stage = local_payment_stage;
+  payment_dialog_room = electricity_room.room_id;
+  lv_label_set_text(payment_confirm_title, title);
+  lv_label_set_text(payment_confirm_text, body);
+  set_button_text(payment_confirm_button, button);
+  lv_obj_clear_flag(payment_confirm_overlay, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(payment_confirm_overlay);
+}
+
 void payment_method_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED ||
+      payment_dialog != PaymentDialog::kNone) return;
+  hide_payment_keyboard();
   const auto method = static_cast<ElectricityPaymentMethod>(
       reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-  request_payment(method);
+  const uint32_t cents = payment_amount_cents();
+  if (!payment_guard::valid_method(method) || !ready_to_pay(cents)) return;
+  pending_payment_method = method;
+  pending_payment_amount_cents = cents;
+  char text[320];
+  snprintf(text, sizeof(text), "%s  ¥%.2f\n房间  %s\n%s · %s\n请核对房间与金额",
+           payment_method_name(method), cents / 100.0, electricity_room.room_name.c_str(),
+           electricity_room.area_name.c_str(), electricity_room.building_name.c_str());
+  open_payment_dialog(PaymentDialog::kSubmit, "确认缴费信息", text, "申请二维码");
 }
 
 void start_new_payment_form() {
   const bool was_running = electricity_is_payment_running();
-  payment_stage_before_new_request = local_payment_stage;
+  if (!clear_persisted_payment_order()) {
+    lv_label_set_text(payment_order_hint, "订单保存失败，请稍后重试");
+    return;
+  }
   electricity_cancel_payment_monitor();
-  payment_recovery_pending = false;
   payment_cancel_pending = was_running;
-  local_payment_stage = LocalPaymentStage::kNone;
-  if (payment_amount_input != nullptr) lv_textarea_set_text(payment_amount_input, "");
-  render_payment_view();
+  reset_order_ui();
+  if (payment_amount_input) lv_textarea_set_text(payment_amount_input, "");
   set_payment_busy(was_running);
-  set_payment_status(was_running
-                         ? "正在停止旧订单监控，请稍候…"
-                         : "输入金额后选择支付方式；未完成订单将继续缴费",
+  set_payment_status(was_running ? "正在停止旧订单查询…" : "输入金额后选择支付方式",
                      0x64748B);
 }
 
 void payment_view_qr_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
-  if (local_payment_stage == LocalPaymentStage::kInterrupted) {
-    if (WiFi.status() != WL_CONNECTED) {
-      set_electricity_refresh_text("请联网");
-      return;
-    }
-    if (!electricity_start_interrupted_payment_verification(
-            cached_payment_method, cached_payment_amount_cents,
-            cached_payment_created_at, cached_payment_order_id.c_str(),
-            cached_payment_balance_before_yuan)) {
-      set_electricity_refresh_text("稍后刷新");
-    }
-    render_payment_view();
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || payment_check_pending) return;
+  const bool interrupted = local_payment_stage == LocalPaymentStage::kInterrupted;
+  if (!interrupted && local_payment_stage != LocalPaymentStage::kConfirmationPaused) {
+    show_payment_qr_overlay();
     return;
   }
-  if (local_payment_stage == LocalPaymentStage::kConfirmationPaused ||
-      (local_payment_stage == LocalPaymentStage::kWarning &&
-       cached_payment_channel_confirmed &&
-       !electricity_is_payment_running())) {
-    if (WiFi.status() != WL_CONNECTED) {
-      set_electricity_refresh_text("请联网");
-      return;
-    }
-    local_payment_stage = LocalPaymentStage::kRecovering;
-    render_payment_view();
-    if (!electricity_start_payment_recovery(
-            cached_payment_method, cached_payment_amount_cents,
-            cached_payment_created_at, cached_payment_order_id.c_str(),
-            cached_payment_balance_before_yuan, true)) {
-      local_payment_stage = LocalPaymentStage::kConfirmationPaused;
-      render_payment_view();
-    }
+  if (!wifi_ready()) {
+    lv_label_set_text(payment_order_hint, "请先连接 WiFi 后再核验");
     return;
   }
-  show_payment_qr_overlay();
+  const bool started = interrupted
+    ? electricity_start_interrupted_payment_verification(
+        cached_payment_method, cached_payment_amount_cents, cached_payment_created_at,
+        cached_payment_order_id.c_str(), cached_payment_room_id.c_str(),
+        cached_payment_balance_before_yuan)
+    : electricity_start_payment_recovery(
+        cached_payment_method, cached_payment_amount_cents, cached_payment_created_at,
+        cached_payment_order_id.c_str(), cached_payment_room_id.c_str(),
+        cached_payment_balance_before_yuan, true);
+  if (!started) {
+    lv_label_set_text(payment_order_hint, "平台正忙，请稍后核验");
+    return;
+  }
+  payment_check_pending = true;
+  if (!interrupted) local_payment_stage = LocalPaymentStage::kRecovering;
+  render_payment_view();
 }
 
 void payment_new_order_event(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || payment_check_pending ||
+      local_payment_stage == LocalPaymentStage::kRequesting) return;
   if (payment_order_is_active()) {
-    char text[180];
-    snprintf(text, sizeof(text),
-             "当前订单仍未完成\n%s ¥%.2f\n\n学校只允许一个未完成订单；"
-             "继续后会优先恢复原订单，而不是重复创建。",
-             payment_method_name(cached_payment_method),
-             cached_payment_amount_cents / 100.0f);
-    lv_label_set_text(payment_confirm_text, text);
-    lv_obj_clear_flag(payment_confirm_overlay, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(payment_confirm_overlay);
+    open_payment_dialog(PaymentDialog::kStop, "停止查询原订单",
+        "本机将停止查询，不再保留记录。\n不会取消学校订单或退款。\n请先核对原订单，请勿重复支付。",
+        "确认停止");
   } else {
     start_new_payment_form();
   }
@@ -2165,14 +2482,21 @@ void payment_new_order_event(lv_event_t *event) {
 
 void payment_confirm_event(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
-  lv_obj_add_flag(payment_confirm_overlay, LV_OBJ_FLAG_HIDDEN);
-  start_new_payment_form();
+  const auto action = payment_dialog;
+  const bool current = payment_dialog_stage == local_payment_stage &&
+                       payment_dialog_room == electricity_room.room_id;
+  dismiss_payment_dialog();
+  if (!current) return;
+  if (action == PaymentDialog::kStop) {
+    start_new_payment_form();
+  } else if (action == PaymentDialog::kSubmit &&
+             pending_payment_amount_cents == payment_amount_cents()) {
+    request_payment(pending_payment_method, pending_payment_amount_cents);
+  }
 }
 
 void payment_confirm_cancel_event(lv_event_t *event) {
-  if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
-    lv_obj_add_flag(payment_confirm_overlay, LV_OBJ_FLAG_HIDDEN);
-  }
+  if (lv_event_get_code(event) == LV_EVENT_CLICKED) dismiss_payment_dialog();
 }
 
 void payment_qr_overlay_event(lv_event_t *event) {
@@ -2283,8 +2607,8 @@ void create_main_screen() {
   home_usage_value = make_label(power, "昨日用量\n--.-- 度", 18, 218);
   lv_obj_set_style_text_color(home_usage_value, color(kThemeTextMuted), LV_PART_MAIN);
   lv_obj_set_style_text_line_space(home_usage_value, 8, LV_PART_MAIN);
-  lv_obj_t *power_hint = make_label(power, "查看电费详情", 18, 338);
-  lv_obj_set_style_text_color(power_hint, color(kThemeInfo), LV_PART_MAIN);
+  home_power_hint = make_label(power, "查看电费详情", 18, 338);
+  lv_obj_set_style_text_color(home_power_hint, color(kThemeInfo), LV_PART_MAIN);
   lv_obj_add_event_cb(power, show_electricity_event, LV_EVENT_CLICKED, nullptr);
 
   refresh_wifi_indicators();
@@ -2488,7 +2812,7 @@ void create_electricity_screen() {
   lv_obj_t *title = make_label(electricity_screen, "宿舍电费", 116, 26);
   lv_obj_set_style_text_color(title, color(kThemeText), LV_PART_MAIN);
   electricity_room_button =
-      make_button(electricity_screen, "307 · 设置", 256, 12, 120, 44, false);
+      make_button(electricity_screen, "房间设置", 256, 12, 120, 44, false);
   lv_obj_add_event_cb(electricity_room_button, show_electricity_room_event,
                       LV_EVENT_CLICKED, nullptr);
   electricity_refresh_button =
@@ -2504,6 +2828,9 @@ void create_electricity_screen() {
                                  kThemeSurface);
   style_data_card(balance);
   make_label(balance, "剩余电费", 12, 8);
+  balance_status_label = make_label(balance, "", 94, 8);
+  lv_obj_set_width(balance_status_label, 110);
+  lv_obj_set_style_text_align(balance_status_label, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
   electricity_balance_value = lv_label_create(balance);
   lv_label_set_text(electricity_balance_value, "--.--");
   lv_obj_set_style_text_font(electricity_balance_value, &lv_font_montserrat_20,
@@ -2540,14 +2867,14 @@ void create_electricity_screen() {
   lv_obj_set_pos(electricity_arrears_value, 12, 33);
   make_label(arrears, "元", 112, 39);
 
-  lv_obj_t *meter = make_panel(electricity_screen, 248, 142, 216, 66,
-                               kThemeSurface);
-  style_data_card(meter);
-  make_label(meter, "最近抄表", 12, 8);
-  electricity_meter_label = make_label(meter, "--", 12, 36);
-  lv_obj_set_width(electricity_meter_label, 192);
-  lv_label_set_long_mode(electricity_meter_label, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_text_color(electricity_meter_label, color(kThemeText),
+  lv_obj_t *refresh = make_panel(electricity_screen, 248, 142, 216, 66,
+                                 kThemeSurface);
+  style_data_card(refresh);
+  make_label(refresh, "刷新时间", 12, 8);
+  electricity_refresh_time_label = make_label(refresh, "--", 12, 36);
+  lv_obj_set_width(electricity_refresh_time_label, 192);
+  lv_label_set_long_mode(electricity_refresh_time_label, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_color(electricity_refresh_time_label, color(kThemeText),
                               LV_PART_MAIN);
 
   lv_obj_t *payment_panel =
@@ -2608,7 +2935,7 @@ void create_electricity_screen() {
           ElectricityPaymentMethod::kWechat)));
 
   alipay_pay_button =
-      make_button(payment_form_view, "支付宝支付", 232, 178, 200, 56, true);
+      make_button(payment_form_view, "支付宝", 232, 178, 200, 56, true);
   lv_obj_set_style_bg_color(alipay_pay_button, color(0x1677FF), LV_PART_MAIN);
   lv_obj_set_style_bg_color(alipay_pay_button, color(0x0E5FCC),
                             LV_PART_MAIN | LV_STATE_PRESSED);
@@ -2625,6 +2952,8 @@ void create_electricity_screen() {
   lv_obj_set_style_border_width(payment_order_view, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(payment_order_view, 0, LV_PART_MAIN);
   payment_order_title = make_label(payment_order_view, "当前缴费", 16, 16);
+  lv_obj_set_size(payment_order_title, 410, 22);
+  lv_label_set_long_mode(payment_order_title, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_color(payment_order_title, color(kThemeText),
                               LV_PART_MAIN);
   payment_order_state = make_label(payment_order_view, "等待扫码付款", 16, 52);
@@ -2676,18 +3005,18 @@ void create_electricity_screen() {
   lv_obj_set_style_text_align(payment_qr_title, LV_TEXT_ALIGN_CENTER,
                               LV_PART_MAIN);
   lv_obj_set_style_text_color(payment_qr_title, color(kThemeText), LV_PART_MAIN);
+  // LVGL only centers the symbol. Reserve a white quiet zone on every side,
+  // even for version 1 (21 modules, 12 pixels each on this canvas).
+  auto *paper = make_panel(qr_card, 34, 46, 352, 352, 0xFFFFFF);
+  lv_obj_set_style_radius(paper, 0, LV_PART_MAIN);
+  lv_obj_set_style_border_width(paper, 0, LV_PART_MAIN);
   payment_qr_object =
-      lv_qrcode_create(qr_card, 300, color(0x000000), color(0xFFFFFF));
-  lv_obj_set_pos(payment_qr_object, 60, 58);
-  payment_qr_result = make_label(qr_card, "", 40, 128);
-  lv_obj_set_size(payment_qr_result, 340, 180);
-  lv_obj_set_style_text_align(payment_qr_result, LV_TEXT_ALIGN_CENTER,
-                              LV_PART_MAIN);
-  lv_obj_set_style_text_line_space(payment_qr_result, 10, LV_PART_MAIN);
-  lv_obj_set_style_text_color(payment_qr_result, color(kThemeText), LV_PART_MAIN);
-  lv_obj_add_flag(payment_qr_result, LV_OBJ_FLAG_HIDDEN);
-  payment_qr_hint = make_label(qr_card, "请使用手机扫码支付", 20, 377);
-  lv_obj_set_width(payment_qr_hint, 380);
+      lv_qrcode_create(paper, 256, color(0x000000), color(0xFFFFFF));
+  lv_obj_center(payment_qr_object);
+  payment_qr_hint = make_label(qr_card, "", 20, 417);
+  lv_obj_set_width(payment_qr_hint, 192);
+  auto *close_qr = make_button(qr_card, "关闭", 242, 404, 152, 44, false);
+  lv_obj_add_event_cb(close_qr, payment_qr_overlay_event, LV_EVENT_CLICKED, nullptr);
   lv_obj_set_style_text_align(payment_qr_hint, LV_TEXT_ALIGN_CENTER,
                               LV_PART_MAIN);
   lv_obj_set_style_text_line_space(payment_qr_hint, 7, LV_PART_MAIN);
@@ -2711,16 +3040,17 @@ void create_electricity_screen() {
   lv_obj_add_flag(confirm_card, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(confirm_card, payment_qr_card_event, LV_EVENT_ALL,
                       nullptr);
-  make_label(confirm_card, "确认新建缴费", 20, 20);
+  payment_confirm_title = make_label(confirm_card, "确认缴费信息", 20, 20);
   payment_confirm_text = make_label(confirm_card, "", 20, 60);
-  lv_obj_set_width(payment_confirm_text, 376);
+  lv_obj_set_size(payment_confirm_text, 376, 152);
+  lv_label_set_long_mode(payment_confirm_text, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_line_space(payment_confirm_text, 7, LV_PART_MAIN);
   lv_obj_t *cancel = make_button(confirm_card, "取消", 20, 224, 176, 52, false);
   lv_obj_add_event_cb(cancel, payment_confirm_cancel_event, LV_EVENT_CLICKED,
                       nullptr);
-  lv_obj_t *confirm =
-      make_button(confirm_card, "继续缴费", 220, 224, 176, 52, true);
-  lv_obj_add_event_cb(confirm, payment_confirm_event, LV_EVENT_CLICKED, nullptr);
+  payment_confirm_button =
+      make_button(confirm_card, "申请二维码", 220, 224, 176, 52, true);
+  lv_obj_add_event_cb(payment_confirm_button, payment_confirm_event, LV_EVENT_CLICKED, nullptr);
   lv_obj_add_flag(payment_confirm_overlay, LV_OBJ_FLAG_HIDDEN);
 
   refresh_electricity_room_button();
@@ -2772,7 +3102,9 @@ void create_electricity_room_screen() {
   lv_obj_t *back =
       make_button(electricity_room_screen, "返回", 16, 16, 104, 44, false);
   lv_obj_add_event_cb(back, show_electricity_event, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t *title = make_label(electricity_room_screen, "房间设置", 144, 29);
+  lv_obj_t *reload = make_button(electricity_room_screen, "刷新", 360, 16, 104, 44, false);
+  lv_obj_add_event_cb(reload, reload_room_options_event, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *title = make_label(electricity_room_screen, "房间设置", 208, 29);
   lv_obj_set_style_text_color(title, color(kThemeText), LV_PART_MAIN);
 
   room_status_label =
@@ -2853,6 +3185,8 @@ void create_settings_screen() {
   lv_obj_set_style_pad_top(network_dropdown, 16, LV_PART_MAIN);
   lv_obj_add_event_cb(network_dropdown, dropdown_ready_event, LV_EVENT_READY,
                       nullptr);
+  lv_obj_add_event_cb(network_dropdown, network_changed_event,
+                      LV_EVENT_VALUE_CHANGED, nullptr);
 
   scan_button =
       make_button(settings_screen, "重新扫描", 304, 111, 160, 54, false);
@@ -2864,6 +3198,7 @@ void create_settings_screen() {
   lv_obj_set_size(password_input, 448, 54);
   lv_textarea_set_one_line(password_input, true);
   lv_textarea_set_password_mode(password_input, true);
+  lv_textarea_set_max_length(password_input, 64);
   lv_textarea_set_placeholder_text(password_input, "输入密码；开放网络可留空");
   lv_obj_set_style_text_font(password_input, &ui_font_cn_16, LV_PART_MAIN);
   lv_obj_set_style_radius(password_input, 12, LV_PART_MAIN);
@@ -2894,7 +3229,7 @@ void create_settings_screen() {
   lv_obj_add_event_cb(connect_button, connect_event, LV_EVENT_CLICKED, nullptr);
 
   lv_obj_t *hint = make_label(
-      settings_screen, "WiFi 仅用于获取实时电费数据", 16, 421);
+      settings_screen, "WiFi 用于电费查询与缴费", 16, 421);
   lv_obj_set_width(hint, 448);
   lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
   lv_obj_set_style_text_color(hint, color(kThemeTextSubtle), LV_PART_MAIN);
@@ -2974,11 +3309,14 @@ void setup() {
   }
   load_cached_electricity();
   load_cached_payment_order();
+  // Keep station configuration in RAM and use the app's existing NVS
+  // namespace for confirmed credentials. poll_wifi owns reconnect timing.
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
   load_wifi_credentials();
   set_dropdown_to_saved_network();
 
   if (!saved_ssid.isEmpty()) {
-    lv_textarea_set_text(password_input, saved_password.c_str());
     start_connection(saved_ssid, saved_password, false);
   } else {
     start_scan();
@@ -2993,6 +3331,9 @@ void loop() {
   poll_electricity();
   poll_room_location();
   lv_timer_handler();
+  if (temperature_pending && millis() - temperature_changed_at >= 180) {
+    send_current_aircon_command();
+  }
   if (keyboard_dismiss_requested) {
     keyboard_dismiss_requested = false;
     hide_keyboard();
