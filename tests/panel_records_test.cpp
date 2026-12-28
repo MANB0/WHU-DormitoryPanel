@@ -28,6 +28,27 @@ int main() {
   memset(last.value.last_read, 'X', sizeof(last.value.last_read));
   assert(!last.valid("R1"));
 
+  PaidFollowUp follow{};
+  follow.checked_at = UINT32_MAX - 999;
+  assert(!follow.due(13999) && follow.due(14000));
+  ++follow.retries;
+  assert(!follow.due(43999) && follow.due(44000));
+  ++follow.retries;
+  assert(!follow.due(118999) && follow.due(119000));
+  ++follow.retries;
+  assert(!follow.pending() && !follow.due(999999));
+  follow = {};
+  follow.observe(NAN, 10, 1000);
+  follow.observe(10, 10, 1);
+  follow.observe(10, 20, 2000);
+  follow.observe(20, 10, 1000);
+  assert(!follow.balance_increased);
+  follow.observe(19.99f, 20, 1);
+  assert(follow.balance_increased && !follow.pending());
+  follow = {};
+  follow.observe(-1.25f, 11.09f, 1234);
+  assert(follow.balance_increased);
+
   Order order{};
   order.method = ElectricityPaymentMethod::kAlipay;
   order.cents = 1234;

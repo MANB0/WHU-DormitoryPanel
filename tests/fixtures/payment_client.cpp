@@ -117,19 +117,21 @@ String md5_hex(const String &plain) {
   assert(plain.indexOf("&Style=-1&LastReadTime=test&") >= 0);
   return scenario == Scenario::kNoSignature ? "" : std::string(32, '0');
 }
-bool read_online() { return true; }
+struct ReadContext { bool optional = false; };
+bool read_online() { return WiFi.status() == WL_CONNECTED; }
 String local_date(time_t) { return "2026-01-01"; }
-bool ensure_clock(String *) { return scenario != Scenario::kClock; }
+bool ensure_clock(String *, bool = false) { return scenario != Scenario::kClock; }
 String url_encode(String s) { return s; }
-bool login(String *token, String *error) {
-  assert(locked);
+bool login(String *token, String *error, ReadContext *read = nullptr) {
+  assert(locked && read_online() && (!read || read->optional));
   if (scenario == Scenario::kLimited) { *error = "API 429"; return false; }
   *token = "fake";
   return scenario != Scenario::kLogin;
 }
 bool get_room_meter(String room, String, cJSON **root, cJSON **data,
-                    String *meter, String *style, String *) {
+                    String *meter, String *style, String *, ReadContext *read = nullptr) {
   assert(locked && room == "R1");
+  if (!style) assert(read && read->optional);
   *root = *data = cJSON_Parse(scenario == Scenario::kOtherRoom ?
       R"({"RoomID":"R2"})" : R"({"RoomID":"R1"})");
   if (scenario == Scenario::kOtherRoomInfo)
@@ -139,8 +141,10 @@ bool get_room_meter(String room, String, cJSON **root, cJSON **data,
   return true;
 }
 String history;
+bool disconnect_on_pay = false;
 unsigned posts = 0, reads = 0;
-bool api_get(String path, String query, String, cJSON **root, cJSON **data, String *error) {
+bool api_get(String path, String query, String, cJSON **root, cJSON **data,
+             String *error, ReadContext *read = nullptr) {
   assert(locked);
   if (path.endsWith("GetReserve")) {
     if (scenario == Scenario::kHttpLimited || scenario == Scenario::kNetwork) {
@@ -153,8 +157,13 @@ bool api_get(String path, String query, String, cJSON **root, cJSON **data, Stri
     if (scenario == Scenario::kNoReadTime) cJSON_DeleteItemFromObject(*data, "readTime");
   } else {
     assert(path.endsWith("GetRoomOrderHistory") && query.indexOf("RoomID=R1") >= 0);
+    assert(read && read->optional && query.indexOf("MeterID=M1") >= 0);
     ++reads;
-    *root = *data = cJSON_Parse(history.c_str());
+    if (history.isEmpty()) return false;
+    *root = cJSON_Parse(history.c_str());
+    assert(*root);
+    *data = cJSON_GetObjectItemCaseSensitive(*root, "Data");
+    if (!*data) *data = *root;
   }
   return *data != nullptr;
 }
@@ -211,6 +220,7 @@ bool http_request(String url, String method, String body, String, String token,
     cJSON_Delete(msg);
   } else if (ajax) {
     assert(!locked && status);
+    if (disconnect_on_pay) WiFi.online = false;
     *status = 200;
     *payload = method == "POST" ?
         R"({"json":"{\"resp_code\":\"00\",\"transStatus\":\"00\"}"})" :
@@ -249,7 +259,16 @@ bool use_alipay_result(const String &payload, const String &, PaymentSession *se
 
 int main() {
   const char *id = "A20260101010101001";
-  history = R"({"orderInfoList":[{"roomId":"R1","meterId":"M1","orderId":"A20260101010101001","orderMoney":"12.30","orderState":"CREDITED"}]})";
+  const char credited[] = R"({"orderInfoList":[{"roomId":"R1","meterId":"M1","orderId":"A20260101010101001","orderMoney":"12.30","orderState":"CREDITED"}]})";
+  const char unverified[] = R"({"orderInfoList":[
+    {"orderId":"A20260101010101001","orderMoney":"12.30","orderState":"已下发"},
+    {"orderId":"school-20260101010101","orderMoney":"12.30","orderState":"已下发"},
+    {"orderId":"A20260101010101002","orderMoney":12.3,"orderState":"CREDITED"},
+    {"orderId":"A20260101010101001","orderMoney":11.3,"orderState":"CREDITED"},
+    {"roomId":"R1","RoomId":"R2","orderId":"A20260101010101001","orderMoney":12.3,"orderState":"CREDITED"},
+    {"meterID":"M2","orderId":"A20260101010101001","orderMoney":12.3,"orderState":"CREDITED"}
+  ]})";
+  history = credited;
   Status status{};
   Result result{};
   for (Method method : {Method::kWechat, Method::kAlipay}) {
@@ -338,23 +357,64 @@ int main() {
     attempt(Scenario::kTimeout, direct, PaymentIssue::kSubmissionUnknown);
     attempt(Scenario::kBadEndpoint, direct, PaymentIssue::kQr);
   }
-  const unsigned before_cancel = posts, before_recovery = reads;
+  // After the channel confirms, the worker gets at most one history read.
+  // Even lost Wi-Fi or a failed GET must leave the balance API available.
+  auto paid_but_unverified = [&](const char *reply, bool drop_wifi) {
+    scenario = Scenario::kPay;
+    checkout = direct;
+    history = reply;
+    disconnect_on_pay = drop_wifi;
+    seen.clear();
+    const unsigned orders = posts, checks = reads;
+    const uint32_t start = millis();
+    assert(electricity_start_payment(Method::kWechat, 1230));
+    assert(electricity_take_payment_result(&result) && result.success);
+    assert(electricity_take_payment_status(&status) && status.channel_confirmed);
+    assert(status.state == State::kConfirmationPaused && !strcmp(status.order_id, id));
+    assert(seen == std::vector<State>({State::kWaitingForPayment,
+                                      State::kChannelPaid, State::kConfirmationPaused}));
+    assert(posts == orders + 1 && reads == checks + (disconnect_on_pay ? 0 : 1));
+    assert(millis() == start && !locked && electricity_can_change_room());
+    WiFi.online = true;
+    disconnect_on_pay = false;
+    tick += 60000;
+  };
+  paid_but_unverified(unverified, false);
+  paid_but_unverified("", false);
+  paid_but_unverified(credited, true);
+
+  const unsigned before_cancel = posts;
   scenario = Scenario::kCancel;
   assert(electricity_start_payment(Method::kWechat, 1230));
   assert(!electricity_take_payment_result(&result));
   assert(!electricity_take_payment_status(&status));
   assert(!electricity_start_payment_recovery(Method::kWechat, 1230, 1780000000,
-                                             id, "R2", 22, true));
-  history = R"({"orderInfoList":[{"roomId":"R2","orderId":"A20260101010101001","orderMoney":12.3,"orderState":"CREDITED"},{"orderId":"A20260101010101002","orderMoney":12.3,"orderState":"CREDITED"}]})";
-  assert(electricity_start_interrupted_payment_verification(Method::kWechat,
-          1230, 1780000000, id, "R1", 22));
-  assert(electricity_take_payment_status(&status) && !status.channel_confirmed);
-  assert(status.state == State::kVerificationPaused);
-  assert(electricity_start_payment_recovery(Method::kWechat, 1230, 1780000000,
-                                            id, "R1", 22, true));
-  assert(electricity_take_payment_status(&status) && status.channel_confirmed);
-  assert(status.state == State::kConfirmationPaused);
-  assert(posts == before_cancel + 1 && reads == before_recovery + 2);
+                                             id, "R2", 22));
+  scenario = Scenario::kPay;
+  auto verify = [&](const String &reply, bool paid, State expected) {
+    history = reply;
+    const unsigned checks = reads;
+    const uint32_t start = millis();
+    assert(paid ? electricity_start_payment_recovery(Method::kWechat, 1230,
+                      1780000000, id, "R1", 22)
+                : electricity_start_interrupted_payment_verification(Method::kWechat,
+                      1230, 1780000000, id, "R1", 22));
+    assert(!electricity_take_payment_result(&result));
+    assert(electricity_take_payment_status(&status) && status.state == expected);
+    assert(status.channel_confirmed == (paid || expected == State::kCredited));
+    assert(posts == before_cancel + 1 && reads == checks + 1);
+    assert(millis() == start && !locked && electricity_can_change_room());
+  };
+  verify(unverified, false, State::kVerificationPaused);
+  verify(unverified, true, State::kConfirmationPaused);
+  verify("", false, State::kVerificationPaused);
+  verify(String(R"({"RoomID":"R2","Data":)") + credited + "}",
+         true, State::kConfirmationPaused);
+  verify(R"({"Data":{"MeterID":"M2","orderInfoList":[
+    {"orderId":"A20260101010101001","orderMoney":12.3,"orderState":"CREDITED"}
+  ]}})", true, State::kConfirmationPaused);
+  verify(credited, true, State::kCredited);
+  const unsigned after_recovery = reads;
   PaymentSession session{};
   session.generation = payment_generation;
   session.room_id = "R1";
@@ -363,6 +423,6 @@ int main() {
   assert(!wait_for_payment_channel(&session));
   assert(electricity_take_payment_status(&status) && !status.channel_confirmed);
   assert(status.state == State::kVerificationPaused && !strcmp(status.order_id, id));
-  assert(posts == before_cancel + 1 && reads == before_recovery + 2);
-  puts("PASS: both channels, staged order and amount checks, one school POST, cancel, recovery");
+  assert(posts == before_cancel + 1 && reads == after_recovery);
+  puts("PASS: both channels, one school POST, scoped single credit check, cancel, recovery");
 }

@@ -30,6 +30,9 @@ class RefreshPlan {
     else request(now);
   }
 
+  // A read started before payment confirmation cannot verify a new balance.
+  bool superseded() const { return follow_up_; }
+
   bool due(uint32_t now) const {
     return scheduled_ && !running_ && now - since_ >= delay_;
   }

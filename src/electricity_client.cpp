@@ -162,7 +162,6 @@ struct PaymentRequest {
   uint32_t amount_cents;
   uint32_t generation;
   bool recovery_only;
-  bool one_shot;
   bool channel_confirmed;
   uint64_t created_at;
   float balance_before_yuan;
@@ -1116,8 +1115,8 @@ bool read_body(HTTPClient &http, ReadSocket &socket, String *body,
   return true;
 }
 
-// The payment path passes no ReadContext. In particular, this low-level
-// transport never repeats payments, order creation or verification requests.
+// A ReadContext controls timeouts and diagnostics. This low-level transport
+// never repeats a request.
 bool api_get(const String &path, const String &query, const String &token,
              cJSON **root_out, cJSON **data_out, String *error,
              ReadContext *read = nullptr) {
@@ -1521,8 +1520,11 @@ bool get_room_meter(const String &room_id, const String &token,
                     String *style, String *error, ReadContext *read = nullptr) {
   const String path = "/v3/XINTF/GetRoomMeterInfo";
   const String query = "RoomID=" + url_encode(room_id);
-  const bool ok = read ? read_get(path, query, root, data, error, read)
-                       : api_get(path, query, token, root, data, error);
+  // Payment checks bring their own token and must never enter the balance
+  // reader's automatic session renewal or retry loop.
+  const bool ok = read && token.isEmpty()
+      ? read_get(path, query, root, data, error, read)
+      : api_get(path, query, token, root, data, error, read);
   if (!ok) return false;
   cJSON *meter = select_electric_meter(*data);
   *meter_id = cJSON_IsObject(meter) ? json_text(meter, "meterId") : "";
@@ -1682,12 +1684,6 @@ uint32_t payment_value(cJSON *object, const char *key) {
   const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
   if (cJSON_IsNumber(item)) return payment_guard::numeric_cents(item->valuedouble);
   return cJSON_IsString(item) ? payment_guard::amount_cents(item->valuestring) : 0;
-}
-
-bool matching_field(cJSON *object, const char *key, const String &expected) {
-  const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
-  return !item || (cJSON_IsString(item) && item->valuestring &&
-                   expected == item->valuestring);
 }
 
 void emit_payment_status(const PaymentSession &session,
@@ -1973,65 +1969,69 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   return false;
 }
 
-// A school-side record must identify this exact transaction.
-bool school_order_credited(const PaymentSession &session, const String &token,
-                           bool *credited, String *description,
-                           String *error) {
-  *credited = false;
+// A failure or inconclusive record means "not verified" and must never
+// downgrade a confirmed channel payment. Each step gets one bounded request.
+bool school_order_credited(const PaymentSession &session) {
   const String &room_id = session.room_id;
-  if (!payment_guard::current(session.generation, payment_generation,
-                              room_id.c_str(), selected_room_id) ||
-      !payment_guard::valid_order(session.order_id.c_str())) {
-    *error = "missing or stale payment identity";
-    return false;
-  }
+  const auto current = [&]() {
+    return read_online() && payment_guard::current(session.generation,
+        payment_generation, room_id.c_str(), selected_room_id);
+  };
+  if (!current() || !payment_guard::valid_order(session.order_id.c_str()) ||
+      session.created_at <= 1700000000ULL) return false;
+
+  ReadContext read;
+  read.optional = true;
+  String error, token;
+  if (!ensure_clock(&error, true) ||
+      session.created_at > uint64_t(time(nullptr)) + 300 ||
+      !current() || !login(&token, &error, &read) || token.isEmpty()) return false;
+
   String meter_id = session.meter_id;
+  const auto in_scope = [&](const cJSON *object) {
+    return usage::in_scope(object, room_id.c_str(), meter_id.c_str());
+  };
   if (meter_id.isEmpty()) {
     cJSON *meter_root = nullptr;
     cJSON *meter_data = nullptr;
-    if (!get_room_meter(room_id, token, &meter_root, &meter_data, &meter_id,
-                        nullptr, error)) {
-      return false;
-    }
+    if (!current() || !get_room_meter(room_id, token, &meter_root, &meter_data,
+                                       &meter_id, nullptr, &error, &read)) return false;
+    const auto *info = cJSON_GetObjectItemCaseSensitive(meter_data, "roomInfo");
+    const bool matches = in_scope(meter_root) && in_scope(meter_data) &&
+                         (!cJSON_IsObject(info) || in_scope(info));
     cJSON_Delete(meter_root);
+    if (!matches) return false;
   }
-  const time_t created = session.created_at > 1700000000ULL
-                             ? static_cast<time_t>(session.created_at)
-                             : time(nullptr) - 86400;
+  if (!electricity_read::option_fits(meter_id.c_str(), 64)) return false;
+  const time_t created = static_cast<time_t>(session.created_at);
   const String query =
       "RoomID=" + url_encode(room_id) + "&StudentId=&MeterID=" +
       url_encode(meter_id) + "&startdate=" + local_date(created - 86400) +
       "&enddate=" + local_date(time(nullptr) + 86400);
   cJSON *root = nullptr;
   cJSON *data = nullptr;
-  if (!api_get("/v3/XINTF/GetRoomOrderHistory", query, token, &root, &data,
-               error)) {
-    return false;
-  }
+  if (!current() || !api_get("/v3/XINTF/GetRoomOrderHistory", query, token,
+                             &root, &data, &error, &read)) return false;
   cJSON *orders = cJSON_GetObjectItemCaseSensitive(data, "orderInfoList");
-  if (!cJSON_IsArray(orders)) {
+  if (!in_scope(root) || !in_scope(data) || !cJSON_IsArray(orders)) {
     cJSON_Delete(root);
-    *error = "missing school order list";
     return false;
   }
+  bool credited = false;
   cJSON *order = nullptr;
   cJSON_ArrayForEach(order, orders) {
-    if (!matching_field(order, "roomId", room_id) ||
-        !matching_field(order, "RoomID", room_id) ||
-        !matching_field(order, "meterId", meter_id) ||
-        !matching_field(order, "MeterID", meter_id)) continue;
+    if (!in_scope(order)) continue;
     const String order_state = json_text(order, "orderState");
     if (!payment_guard::credited(session.order_id.c_str(), session.amount_cents,
             json_text(order, "orderId").c_str(),
             json_text(order, "orderTranJnl").c_str(),
             json_text(order, "orderFlag").c_str(),
             payment_value(order, "orderMoney"), order_state.c_str())) continue;
-    *credited = true;
-    *description = order_state;
+    credited = true;
     break;
   }
   cJSON_Delete(root);
-  return true;
+  return credited;
 }
 
 using ChannelPollResult = payment_guard::Channel;
@@ -2136,18 +2136,11 @@ ChannelPollResult poll_channel(PaymentSession *session, String *message) {
 }
 
 constexpr uint32_t kChannelLifetimeMs = 30UL * 60UL * 1000UL;
-constexpr uint32_t kSchoolConfirmationLifetimeMs = 30UL * 60UL * 1000UL;
 
 uint32_t channel_poll_interval(uint32_t elapsed_ms) {
   if (elapsed_ms < 2UL * 60UL * 1000UL) return 5000;
   if (elapsed_ms < 10UL * 60UL * 1000UL) return 10000;
   return 30000;
-}
-
-uint32_t school_poll_interval(uint32_t elapsed_ms) {
-  if (elapsed_ms < 2UL * 60UL * 1000UL) return 10000;
-  if (elapsed_ms < 10UL * 60UL * 1000UL) return 30000;
-  return 2UL * 60UL * 1000UL;
 }
 
 uint32_t error_backoff(uint8_t consecutive_errors, uint32_t maximum_ms) {
@@ -2213,115 +2206,24 @@ bool wait_for_payment_channel(PaymentSession *session) {
   return false;
 }
 
-bool confirm_school_credit(PaymentSession *session, bool one_shot) {
-  const uint32_t phase_started = millis();
-  uint32_t next_poll_at = phase_started;
-  uint8_t consecutive_errors = 0;
-  bool warning_visible = false;
-  String token;
-  while (session->generation == payment_generation) {
-    const uint32_t now_ms = millis();
-    const uint32_t elapsed = now_ms - phase_started;
-    if (one_shot && elapsed >= 60000) {
-      emit_payment_status(*session,
-                          session->channel_confirmed
-                              ? ElectricityPaymentState::kConfirmationPaused
-                              : ElectricityPaymentState::kVerificationPaused,
-                          "manual school confirmation timed out");
-      return false;
-    }
-    if (!one_shot && elapsed >= kSchoolConfirmationLifetimeMs) {
-      emit_payment_status(*session,
-                          ElectricityPaymentState::kConfirmationPaused,
-                          "automatic school confirmation paused after 30 minutes");
-      return false;
-    }
-    if (WiFi.status() != WL_CONNECTED ||
-        static_cast<int32_t>(now_ms - next_poll_at) < 0) {
-      vTaskDelay(pdMS_TO_TICKS(250));
-      continue;
-    }
-
-    String error;
-    if (token.isEmpty() && !login(&token, &error)) {
-      consecutive_errors = min<uint8_t>(consecutive_errors + 1, 8);
-      if (one_shot) {
-        emit_payment_status(*session,
-                            session->channel_confirmed
-                                ? ElectricityPaymentState::kConfirmationPaused
-                                : ElectricityPaymentState::kVerificationPaused,
-                            error);
-        return false;
-      }
-      if (consecutive_errors >= 3 && !warning_visible) {
-        emit_payment_status(*session, ElectricityPaymentState::kQueryWarning,
-                            error);
-        warning_visible = true;
-      }
-      next_poll_at = millis() + error_backoff(consecutive_errors, 5UL * 60UL * 1000UL);
-      continue;
-    }
-
-    bool credited = false;
-    String description;
-    const bool query_ok = school_order_credited(
-        *session, token, &credited, &description, &error);
-    if (query_ok && credited) {
-      emit_payment_status(*session, ElectricityPaymentState::kCredited,
-                          description);
-      return true;
-    }
-    if (!query_ok) {
-      // The JWT may have expired or the network may have failed. Discard it so
-      // the next bounded attempt performs exactly one fresh login.
-      token = "";
-      consecutive_errors = min<uint8_t>(consecutive_errors + 1, 8);
-      if (one_shot) {
-        emit_payment_status(*session,
-                            session->channel_confirmed
-                                ? ElectricityPaymentState::kConfirmationPaused
-                                : ElectricityPaymentState::kVerificationPaused,
-                            error);
-        return false;
-      }
-      if (consecutive_errors >= 3 && !warning_visible) {
-        emit_payment_status(*session, ElectricityPaymentState::kQueryWarning,
-                            error);
-        warning_visible = true;
-      }
-      next_poll_at = millis() + error_backoff(consecutive_errors, 5UL * 60UL * 1000UL);
-      continue;
-    }
-
-    consecutive_errors = 0;
-    if (warning_visible) {
-      emit_payment_status(*session, ElectricityPaymentState::kChannelPaid,
-                          "school confirmation query recovered");
-      warning_visible = false;
-    }
-    if (one_shot) {
-      emit_payment_status(*session,
-                          session->channel_confirmed
-                              ? ElectricityPaymentState::kConfirmationPaused
-                              : ElectricityPaymentState::kVerificationPaused,
-                          session->channel_confirmed
-                              ? "school has not reported this order as credited yet"
-                              : "exact school record not found; payment remains unconfirmed");
-      return false;
-    }
-    next_poll_at = millis() + school_poll_interval(elapsed);
+// Never hold the school API lock while waiting for the next check. A later
+// UI request starts an independent read and cannot resubmit an order.
+void confirm_school_credit(const PaymentSession &session) {
+  payment_phase = PaymentPhase::kConfirmingSchool;
+  bool credited = false;
+  if (read_online() && session.generation == payment_generation) {
+    lock_school_api();
+    credited = school_order_credited(session);
+    unlock_school_api();
   }
-  return false;
-}
-
-void monitor_payment(PaymentSession *session, bool recovery_only,
-                     bool one_shot) {
-  // Strict serial chain: no school request is issued until the payment channel
-  // has explicitly confirmed receipt. A reboot recovery is allowed to start at
-  // the school phase only when the persisted UI stage was already ChannelPaid.
-  if (!recovery_only && !wait_for_payment_channel(session)) return;
-  if (session->generation != payment_generation) return;
-  confirm_school_credit(session, one_shot);
+  using State = ElectricityPaymentState;
+  if (credited) {
+    emit_payment_status(session, State::kCredited, "school credit verified");
+  } else {
+    emit_payment_status(session, session.channel_confirmed
+        ? State::kConfirmationPaused : State::kVerificationPaused,
+        "school credit not verified");
+  }
 }
 
 // vTaskDelete(nullptr) does not unwind the C++ stack. Let each worker return
@@ -2439,19 +2341,7 @@ void run_payment(void *parameter) {
   session.channel_confirmed = request.channel_confirmed;
 
   if (request.recovery_only) {
-    payment_phase = PaymentPhase::kConfirmingSchool;
-    lock_school_api();
-    String error;
-    if (session.generation == payment_generation &&
-        (!ensure_clock(&error) || session.created_at > uint64_t(time(nullptr)) + 300)) {
-      emit_payment_status(session,
-          session.channel_confirmed ? ElectricityPaymentState::kConfirmationPaused
-                                    : ElectricityPaymentState::kVerificationPaused,
-          "clock unavailable for order verification");
-    } else if (session.generation == payment_generation) {
-      monitor_payment(&session, true, request.one_shot);
-    }
-    unlock_school_api();
+    confirm_school_credit(session);
     return;
   }
 
@@ -2514,15 +2404,7 @@ void run_payment(void *parameter) {
                         "waiting for payment");
     if (wait_for_payment_channel(&session) &&
         session.generation == payment_generation) {
-      // A refresh that started while the QR was waiting may still own the
-      // school API. Wait for that single bounded query to finish, then keep
-      // the complete credit-confirmation phase serial.
-      payment_phase = PaymentPhase::kConfirmingSchool;
-      lock_school_api();
-      if (session.generation == payment_generation) {
-        confirm_school_credit(&session, false);
-      }
-      unlock_school_api();
+      confirm_school_credit(session);
     }
   }
 }
@@ -2732,7 +2614,7 @@ namespace {
 bool launch_payment(ElectricityPaymentMethod method, uint32_t amount_cents,
                     uint64_t created_at, const char *order_id,
                     const char *room_id, float balance_before_yuan,
-                    bool recovery, bool one_shot, bool channel_confirmed) {
+                    bool recovery, bool channel_confirmed) {
   if (!payment_guard::valid_method(method) ||
       !payment_guard::valid_amount(amount_cents) ||
       !electricity_read::option_fits(room_id, sizeof(selected_room_id)) ||
@@ -2740,8 +2622,8 @@ bool launch_payment(ElectricityPaymentMethod method, uint32_t amount_cents,
       !electricity_can_change_room() || !payment_status_queue ||
       !payment_result_queue || !school_api_mutex || !read_online()) return false;
   if (recovery) {
-    if (!payment_guard::valid_order(order_id) || created_at <= 1700000000ULL ||
-        (!channel_confirmed && !one_shot)) return false;
+    if (!payment_guard::valid_order(order_id) || created_at <= 1700000000ULL)
+      return false;
   } else if (electricity_payment_cooldown_seconds()) {
     return false;
   }
@@ -2754,7 +2636,6 @@ bool launch_payment(ElectricityPaymentMethod method, uint32_t amount_cents,
   request->amount_cents = amount_cents;
   request->generation = generation;
   request->recovery_only = recovery;
-  request->one_shot = one_shot;
   request->channel_confirmed = channel_confirmed;
   request->created_at = created_at;
   request->balance_before_yuan = balance_before_yuan;
@@ -2781,7 +2662,7 @@ bool launch_payment(ElectricityPaymentMethod method, uint32_t amount_cents,
 bool electricity_start_payment(ElectricityPaymentMethod method,
                                uint32_t amount_cents) {
   return launch_payment(method, amount_cents, 0, nullptr, selected_room_id,
-                        NAN, false, false, false);
+                        NAN, false, false);
 }
 
 bool electricity_is_payment_running() { return payment_running; }
@@ -2816,10 +2697,9 @@ bool electricity_start_payment_recovery(ElectricityPaymentMethod method,
                                         uint64_t created_at,
                                         const char *order_id,
                                         const char *room_id,
-                                        float balance_before_yuan,
-                                        bool one_shot) {
+                                        float balance_before_yuan) {
   return launch_payment(method, amount_cents, created_at, order_id, room_id,
-                        balance_before_yuan, true, one_shot, true);
+                        balance_before_yuan, true, true);
 }
 
 bool electricity_start_interrupted_payment_verification(
@@ -2827,5 +2707,5 @@ bool electricity_start_interrupted_payment_verification(
     uint64_t created_at, const char *order_id, const char *room_id,
     float balance_before_yuan) {
   return launch_payment(method, amount_cents, created_at, order_id, room_id,
-                        balance_before_yuan, true, true, false);
+                        balance_before_yuan, true, false);
 }

@@ -65,8 +65,9 @@ static void refresh() {
   assert(!p.due(now + RefreshPlan::kRegularMs));
   p.started();
   p.after_credit(now);
+  assert(p.superseded());
   p.success(now + 5);
-  assert(p.due(now + 5));
+  assert(p.due(now + 5) && !p.superseded());
   p.started();
   p.after_credit(now + 5);
   p.failure(now + 10, true);
