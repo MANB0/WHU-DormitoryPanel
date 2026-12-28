@@ -88,7 +88,7 @@ void reset_room() {
   discard = pending;
 }
 
-void credited() {
+void payment_changed() {
   state.received_credit = true;
   state.balance_ready = false;
   state.retry_after_balance[1] = false;
@@ -552,7 +552,9 @@ bool can_read(uint32_t now) {
       !electricity_is_location_querying() && !payment_recovery_pending &&
       !payment_cancel_pending && !payment_check_pending &&
       payment_dialog == PaymentDialog::kNone && !payment_keyboard_is_visible() &&
-      !payment_order_is_active();
+      (!payment_order_is_active() ||
+       (local_payment_stage == LocalPaymentStage::kConfirmationPaused &&
+        cached_payment_channel_confirmed));
 }
 
 void start_read(bool history) {

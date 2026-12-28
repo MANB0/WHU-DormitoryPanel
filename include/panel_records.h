@@ -67,6 +67,29 @@ struct Order {
   }
 };
 
+// In-memory observations only. A change in a shared room's balance does not
+// establish the identity of a particular payment or complete its NVS record.
+struct PaidFollowUp {
+  bool balance_increased = false;
+  uint8_t retries = 0;
+  uint32_t checked_at = 0;
+
+  void observe(float before, float after, uint32_t cents) {
+    // At 2^17 yuan a float can no longer distinguish adjacent cents.
+    if (!isfinite(before) || !isfinite(after) || !payment_guard::valid_amount(cents) ||
+        after <= before || fabs(before) >= 131072 || fabs(after) >= 131072) return;
+    // Balances may be negative. Compare their displayed amounts to the cent.
+    if (round(double(after) * 100) - round(double(before) * 100) == cents)
+      balance_increased = true;
+  }
+
+  bool pending() const { return !balance_increased && retries < 3; }
+  bool due(uint32_t now) const {
+    const uint32_t delays[] = {15000, 45000, 120000};
+    return pending() && now - checked_at >= delays[retries];
+  }
+};
+
 // Use a monotonic upper bound as well as the server time. A clock adjustment
 // must never extend an already displayed QR or wrap the subtraction.
 inline uint32_t seconds_left(uint64_t created, uint64_t now,

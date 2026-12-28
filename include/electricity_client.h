@@ -103,8 +103,7 @@ enum class ElectricityPaymentState : uint8_t {
   kCredited,
   kExpired,
   kQueryWarning,
-  // The channel has confirmed payment, but the bounded automatic school-side
-  // confirmation window ended without an exact matching credit record.
+  // The channel confirmed payment. A single school check was inconclusive.
   kConfirmationPaused,
   // A reboot, update or timeout interrupted the channel session before payment
   // was confirmed. An explicit exact-order verification did not prove that
@@ -114,7 +113,7 @@ enum class ElectricityPaymentState : uint8_t {
 
 struct ElectricityPaymentStatus {
   ElectricityPaymentState state;
-  // A later coalesced warning must still preserve an earlier channel success.
+  // Coalesced status events must still preserve an earlier channel success.
   bool channel_confirmed;
   uint32_t generation;
   char room_id[32];
@@ -161,19 +160,14 @@ bool electricity_take_payment_status(ElectricityPaymentStatus *status);
 // remote order; it only stops this panel from polling it.
 void electricity_cancel_payment_monitor();
 
-// Restores school-side credit confirmation only for an order whose payment
-// channel had already been confirmed before reboot. Channel cookies and the
-// original QR are intentionally not persisted. Set one_shot for the UI's
-// explicit "check again" action after automatic confirmation has paused.
-// Both recovery APIs require the original persisted room, which must still
-// exactly match the room currently selected on the panel.
+// Run one school-side check for a channel-confirmed payment. Both recovery
+// APIs require the original room and never replay a QR, cookie or order POST.
 bool electricity_start_payment_recovery(ElectricityPaymentMethod method,
                                         uint32_t amount_cents,
                                         uint64_t created_at,
                                         const char *order_id,
                                         const char *room_id,
-                                        float balance_before_yuan,
-                                        bool one_shot = false);
+                                        float balance_before_yuan);
 
 // Explicitly verifies a persisted order whose payment-channel cookies were
 // lost before confirmation (for example after a firmware update). This is

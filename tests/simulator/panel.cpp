@@ -244,8 +244,8 @@ bool electricity_take_payment_status(ElectricityPaymentStatus *r) {
 }
 void electricity_cancel_payment_monitor() { api.paying = false; }
 bool electricity_start_payment_recovery(Method m, uint32_t c, uint64_t created,
-     const char *id, const char *room, float, bool once) {
-  assert(once && !api.paying && m == api.qr.method && c == 1234);
+     const char *id, const char *room, float) {
+  assert(!api.paying && m == api.qr.method && c == 1234);
   assert(created == api.qr.created_at && !strcmp(id, api.qr.order_id) && api.room == room);
   ++api.recoveries;
   return api.paying = true;
@@ -699,7 +699,7 @@ void statistics() {
   deliver_stats();
   assert(page::current() && page::state.orders.count == 0);
   screen("usage-empty");
-  page::credited();
+  page::payment_changed();
   assert(!page::current());
   now += 6000;
   page::poll();
@@ -939,6 +939,58 @@ void rejected_before_submission() {
   assert(strstr(lv_label_get_text(payment_status_label), "未提交"));
   assert(payment_status_label->coords.y2 < wechat_pay_button->coords.y1);
 }
+void paid_without_exact_school_id() {
+  // The single-slot status queue can deliver the pause before the UI sees
+  // kChannelPaid. Do not depend on seeing the intermediate event.
+  const int before = api.orders, restored = api.recoveries;
+  submit(wechat_pay_button);
+  api.qr.balance_before_yuan = 73.52f;
+  qr();
+  status(State::kConfirmationPaused);
+  assert(!payment_qr_available() && cached_payment_channel_confirmed);
+  assert(!flash["payment"].empty() && !api.paying);
+  balance(73.52f);
+  assert(!paid_follow_up.balance_increased);
+  screen("paid-awaiting-balance");
+  assert(usage_view::can_read(now));
+  now = paid_follow_up.checked_at + 14999;
+  poll_payment();
+  assert(api.recoveries == restored);
+  now++;
+  poll_payment();
+  assert(api.recoveries == restored + 1 && local_payment_stage == Stage::kRecovering);
+  status(State::kConfirmationPaused);
+  balance(74.52f); // A different amount does not match this payment.
+  assert(!paid_follow_up.balance_increased);
+  restart_session();
+  assert(payment_recovery_pending && !paid_follow_up.balance_increased);
+  poll_payment();
+  assert(api.recoveries == restored + 2 && local_payment_stage == Stage::kRecovering);
+  status(State::kConfirmationPaused);
+  balance(85.86f);
+  assert(paid_follow_up.balance_increased);
+  assert(local_payment_stage == Stage::kConfirmationPaused && !flash["payment"].empty());
+  assert(strstr(lv_label_get_text(payment_order_state), "余额已增加"));
+  assert(!strstr(lv_label_get_text(payment_order_state), "已到账"));
+  now += 180000;
+  poll_payment();
+  assert(!api.paying && api.recoveries == restored + 2 && api.orders == before + 1);
+  usage_view::poll();
+  assert(stats.running && stats.result.history);
+  stats.result.orders.end_day = usage::beijing_day(time(nullptr));
+  stats.result.orders.count = 1;
+  stats.result.orders.orders[0] = {stats.result.orders.end_day, 1234, 830};
+  deliver_stats();
+  screen("paid-balance");
+  assert(payment_order_hint->coords.y2 < payment_view_qr_button->coords.y1);
+  tap(payment_new_order_button);
+  assert(payment_dialog == PaymentDialog::kStop && !flash["payment"].empty());
+  screen("paid-review");
+  tap(payment_confirm_button);
+  assert(local_payment_stage == Stage::kNone && flash["payment"].empty());
+  assert(api.orders == before + 1);
+  puts("Paid without exact school ID: bounded verification, fresh balance, history, recovery and explicit dismissal: PASS");
+}
 void cycles() {
   lv_mem_monitor_t used{};
   uint32_t free_after_warmup = 0;
@@ -991,6 +1043,7 @@ int main() {
   first_payment();
   interrupted();
   rejected_before_submission();
+  paid_without_exact_school_id();
   cycles();
   week();
 }

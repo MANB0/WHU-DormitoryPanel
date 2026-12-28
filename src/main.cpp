@@ -136,7 +136,7 @@ lv_obj_t *usage_button = nullptr;
 namespace usage_view {
 void balance(float yuan, bool fresh);
 void reset_room();
-void credited();
+void payment_changed();
 }
 
 enum class AirconProfile : uint8_t {
@@ -210,6 +210,7 @@ bool payment_storage_failed = false;
 bool payment_check_pending = false;
 bool payment_recovery_pending = false;
 bool cached_payment_channel_confirmed = false;
+panel_records::PaidFollowUp paid_follow_up;
 bool payment_cancel_pending = false;
 uint32_t payment_last_ui_tick_ms = 0;
 
@@ -610,6 +611,13 @@ void load_cached_payment_order() {
 void apply_electricity_data(const ElectricityData &data) {
   show_electricity_data(data);
   usage_view::balance(data.balance_yuan, true);
+  if (cached_payment_channel_confirmed && !payment_recovery_pending &&
+      local_payment_stage == LocalPaymentStage::kConfirmationPaused &&
+      cached_payment_room_id == electricity_room.room_id && !electricity_refresh.superseded()) {
+    paid_follow_up.observe(cached_payment_balance_before_yuan,
+                           data.balance_yuan, cached_payment_amount_cents);
+    render_payment_view();
+  }
   panel_records::Reading last{};
   last.value = data;
   const bool saved = panel_records::copy(last.room, electricity_room.room_id.c_str()) &&
@@ -914,9 +922,9 @@ void render_payment_view() {
       break;
     case Stage::kChannelPaid:
     case Stage::kRecovering:
-      state = "已支付，正在确认电费到账";
+      state = "支付成功，正在核对学校记录";
       hint = "请勿重复支付";
-      state_color = kThemeWarning;
+      state_color = kThemeInfo;
       break;
     case Stage::kCredited:
       state = "缴费成功，电费已到账";
@@ -934,9 +942,17 @@ void render_payment_view() {
       state_color = kThemeWarning;
       break;
     case Stage::kConfirmationPaused:
-      state = "已支付，到账尚未确认";
-      hint = payment_recovery_pending ? "联网后自动核验一次" : "可核验原订单，请勿重复支付";
-      state_color = kThemeWarning;
+      if (paid_follow_up.balance_increased) {
+        state = "已支付，余额已增加";
+        hint = "增加金额相符，到账以学校记录为准";
+        state_color = kThemeInfo;
+      } else {
+        state = "支付成功，学校到账待核对";
+        hint = payment_recovery_pending ? "联网后自动核验原订单" :
+            paid_follow_up.pending() ? "稍后自动复查，请勿重复支付" :
+            "请在学校平台核对，请勿重复支付";
+        state_color = kThemeWarning;
+      }
       break;
     case Stage::kInterrupted:
       state = payment_check_pending ? "正在核验原订单…" : "支付中断，尚未确认到账";
@@ -966,9 +982,9 @@ void render_payment_view() {
   set_button_text(payment_view_qr_button,
       paused ? (payment_check_pending ? "正在核验…" : "核验原订单") :
       paid ? "已支付" : "查看二维码");
-  set_button_text(payment_new_order_button, stage == Stage::kUncertain
-                       ? "核对后关闭" : payment_order_is_active()
-                      ? "停止查询" : "新建缴费");
+  set_button_text(payment_new_order_button,
+      stage == Stage::kUncertain || stage == Stage::kConfirmationPaused
+          ? "核对后关闭" : payment_order_is_active() ? "停止查询" : "新建缴费");
   set_button_enabled(payment_view_qr_button, can_check || payment_qr_available());
   set_button_enabled(payment_new_order_button,
                      stage != Stage::kRequesting && stage != Stage::kRecovering &&
@@ -1032,6 +1048,7 @@ void reset_order_ui() {
   cached_payment_created_at = 0;
   cached_payment_balance_before_yuan = NAN;
   cached_payment_channel_confirmed = false;
+  paid_follow_up = {};
   payment_recovery_pending = false;
   payment_check_pending = false;
   payment_qr_encoded = false;
@@ -1169,8 +1186,6 @@ void receive_payment_status(const ElectricityPaymentStatus &status) {
     case State::kCredited:
       cached_payment_channel_confirmed = true;
       local_payment_stage = Stage::kCredited;
-      usage_view::credited();
-      electricity_refresh.after_credit(millis());
       break;
     case State::kChannelPaid:
       cached_payment_channel_confirmed = true;
@@ -1196,6 +1211,14 @@ void receive_payment_status(const ElectricityPaymentStatus &status) {
       // terminal pause should offer a manual check.
       local_payment_stage = Stage::kWarning;
       break;
+  }
+  // The worker queue is a single slot. Its final result may arrive before
+  // the UI consumes kChannelPaid. Always schedule a fresh read on completion.
+  if (local_payment_stage == Stage::kCredited ||
+      local_payment_stage == Stage::kConfirmationPaused) {
+    paid_follow_up.checked_at = millis();
+    usage_view::payment_changed();
+    electricity_refresh.after_credit(millis());
   }
   if (previous == local_payment_stage && paid_before == cached_payment_channel_confirmed &&
       !checking) return;
@@ -1224,19 +1247,31 @@ void poll_payment() {
   ElectricityPaymentStatus status{};
   if (electricity_take_payment_status(&status)) receive_payment_status(status);
 
-  if (payment_recovery_pending && wifi_ready() && !electricity_is_payment_running()) {
+  const uint32_t now = millis();
+  // Only the UI schedules later checks. No payment task or school API lock
+  // is retained while waiting. Balance refreshes have priority over retries.
+  const bool retry = paid_follow_up.due(now) &&
+      electricity_refresh.idle_for(now, 1000) && !electricity_refresh.limited(now);
+  if (local_payment_stage == LocalPaymentStage::kConfirmationPaused &&
+      cached_payment_channel_confirmed && (payment_recovery_pending || retry) &&
+      payment_dialog == PaymentDialog::kNone && !payment_check_pending &&
+      !payment_cancel_pending && wifi_ready() && !electricity_is_payment_running() &&
+      !electricity_is_fetching() && !electricity_is_location_querying()) {
+    const bool restoring = payment_recovery_pending;
     payment_recovery_pending = false;
+    if (!restoring) ++paid_follow_up.retries;
+    paid_follow_up.checked_at = now;
     if (electricity_start_payment_recovery(
           cached_payment_method, cached_payment_amount_cents, cached_payment_created_at,
           cached_payment_order_id.c_str(), cached_payment_room_id.c_str(),
-          cached_payment_balance_before_yuan, true)) {
+          cached_payment_balance_before_yuan)) {
       payment_check_pending = true;
       local_payment_stage = LocalPaymentStage::kRecovering;
-      dismiss_payment_dialog();
+    } else {
+      electricity_refresh.request(now);
     }
     render_payment_view();
   }
-  const uint32_t now = millis();
   if (now - payment_last_ui_tick_ms < 1000) return;
   payment_last_ui_tick_ms = now;
   if (!cached_payment_qr.isEmpty() && !payment_qr_available()) {
@@ -2521,7 +2556,7 @@ void payment_view_qr_event(lv_event_t *event) {
     : electricity_start_payment_recovery(
         cached_payment_method, cached_payment_amount_cents, cached_payment_created_at,
         cached_payment_order_id.c_str(), cached_payment_room_id.c_str(),
-        cached_payment_balance_before_yuan, true);
+        cached_payment_balance_before_yuan);
   if (!started) {
     lv_label_set_text(payment_order_hint, "平台正忙，请稍后核验");
     return;
@@ -2535,9 +2570,14 @@ void payment_new_order_event(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_CLICKED || payment_check_pending ||
       local_payment_stage == LocalPaymentStage::kRequesting) return;
   if (payment_order_is_active()) {
-    open_payment_dialog(PaymentDialog::kStop, "停止查询原订单",
-        "本机将停止查询，不再保留记录。\n不会取消学校订单或退款。\n请先核对原订单，请勿重复支付。",
-        "确认停止");
+    if (local_payment_stage == LocalPaymentStage::kConfirmationPaused) {
+      open_payment_dialog(PaymentDialog::kStop, "已核对学校记录？",
+          "关闭会清除本机待核验记录。\n请确认学校已收到这笔缴费。\n请勿重复支付。", "确认关闭");
+    } else {
+      open_payment_dialog(PaymentDialog::kStop, "停止查询原订单",
+          "本机将停止查询，不再保留记录。\n不会取消学校订单或退款。\n请先核对原订单，请勿重复支付。",
+          "确认停止");
+    }
   } else {
     start_new_payment_form();
   }
