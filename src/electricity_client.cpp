@@ -83,7 +83,6 @@ struct UsageSnapshot {
   char meter[64]{};
   uint32_t ip = 0;
   uint32_t revision = 0;
-  bool lookback = false;
   String token;
 } latest_usage;
 
@@ -1180,7 +1179,7 @@ bool api_get(const String &path, const String &query, const String &token,
                          ? ElectricityError::kAuthentication
                          : ElectricityError::kOther;
     }
-    *error = "API Code error at " + path;
+    *error = code == 429 ? String("API 429") : "API Code error at " + path;
     cJSON_Delete(root);
     return false;
   }
@@ -1199,7 +1198,7 @@ bool api_get(const String &path, const String &query, const String &token,
                      : auth ? ElectricityError::kAuthentication
                             : ElectricityError::kOther;
     }
-    *error = "business error at " + path;
+    *error = result == 429 ? String("API 429") : "business error at " + path;
     cJSON_Delete(root);
     return false;
   }
@@ -1528,11 +1527,24 @@ bool get_room_meter(const String &room_id, const String &token,
   cJSON *meter = select_electric_meter(*data);
   *meter_id = cJSON_IsObject(meter) ? json_text(meter, "meterId") : "";
   if (style != nullptr) {
-    *style = cJSON_IsObject(meter) ? json_text(meter, "style") : "";
-    if (style->isEmpty() && cJSON_IsObject(meter)) {
-      const double value = read_number(meter, "style", -1);
-      if (value >= 0 && value <= INT32_MAX && value == trunc(value))
-        *style = String(static_cast<int>(value));
+    // The school explicitly returns -1 on some electricity meters. Never
+    // manufacture that value from a missing or malformed field.
+    *style = "";
+    const auto *field = cJSON_GetObjectItemCaseSensitive(meter, "style");
+    if (cJSON_IsNumber(field)) {
+      const double n = field->valuedouble;
+      if (n >= -1 && n <= INT32_MAX && n == trunc(n))
+        *style = String(static_cast<int>(n));
+    } else if (cJSON_IsString(field) && field->valuestring) {
+      const char *p = field->valuestring;
+      if (!strcmp(p, "-1")) {
+        *style = "-1";
+      } else if (*p) {
+        int64_t n = 0;
+        while (*p >= '0' && *p <= '9' && n <= INT32_MAX)
+          n = n * 10 + (*p++ - '0');
+        if (!*p && n <= INT32_MAX) *style = String(static_cast<int>(n));
+      }
     }
   }
   if (meter_id->isEmpty()) {
@@ -1608,12 +1620,17 @@ bool query_electricity(const String &room_id, ElectricityData *output,
   return true;
 }
 
-// A private token, without read_get()'s login or retry. Recheck the session
-// and main tasks before each optional request, including the continuation.
-ElectricityError usage_get(const UsageSnapshot &source, bool history,
-                           int32_t start, int32_t end, bool (*cancelled)(),
-                           cJSON **root, cJSON **data) {
+// One bounded request per data set. The card and history page use the same
+// query, including older transactions even when there are recent payments.
+ElectricityError query_usage(const UsageSnapshot &source, int64_t now,
+                             UsageResult *out, bool (*cancelled)() = nullptr) {
   using Error = ElectricityError;
+  const int32_t today = usage::beijing_day(now);
+  if (today < 0) return Error::kInvalidData;
+  const bool history = out->history;
+  const int days = history ? usage::kLookbackDays : usage::kDays;
+  const int32_t end = history ? today : today - 1;
+  const int32_t start = end - days + 1;
   if (cancelled && cancelled()) return Error::kOther;
   if (!read_online() || source.ip != uint32_t(WiFi.localIP()))
     return Error::kNetwork;
@@ -1640,63 +1657,13 @@ ElectricityError usage_get(const UsageSnapshot &source, bool history,
   String error;
   const char *path = history ? "/v3/XINTF/GetRoomOrderHistory"
                              : "/v3/XINTF/GetMeterDayValue";
-  return api_get(path, query, source.token, root, data, &error, &read)
-      ? Error::kNone : read.reason;
-}
-
-// Keep the history tab strictly at 30 days. Even if a continuation fails,
-// the empty recent list is still valid and an older confirmed credit survives.
-void query_prior_credit(const UsageSnapshot &source, int32_t today,
-                        usage::PriorCredit *prior, bool (*cancelled)()) {
-  constexpr int window = usage::kLookbackDays - usage::kDays;
-  const int32_t oldest = today - usage::kDays;
   cJSON *root = nullptr, *data = nullptr;
-  if (usage_get(source, true, oldest - window + 1, oldest, cancelled, &root,
-                &data) != ElectricityError::kNone) return;
-  usage::History older{};
-  const bool ok = usage::parse_history(data, oldest, source.room, source.meter,
-                                      &older, window);
+  if (!api_get(path, query, source.token, &root, &data, &error, &read))
+    return read.reason;
+  const bool ok = history
+      ? usage::parse_history(data, end, source.room, source.meter, &out->orders, days)
+      : usage::parse_series(data, end, &out->series, source.room, source.meter);
   cJSON_Delete(root);
-  if (!ok) return;
-  prior->as_of = today;
-  if (!older.count) return;
-  prior->last = older.orders[0];
-  const int32_t first = prior->last.day + 1;
-  if (first >= oldest) return;
-  root = data = nullptr;
-  if (usage_get(source, false, first, oldest - 1, cancelled, &root,
-                &data) != ElectricityError::kNone) return;
-  // One response, disjoint slices. The short first slice excludes both the
-  // recharge date and any stray records outside the requested date range.
-  for (int32_t end = oldest - 1; end >= first; end -= usage::kDays) {
-    if (cancelled && cancelled()) break;
-    usage::Series slice{};
-    if (!usage::parse_series(data, end, &slice, source.room, source.meter)) continue;
-    const auto sum = usage::totals(slice, end - first + 1);
-    prior->earlier.centi_kwh += sum.centi_kwh;
-    prior->earlier.cents += sum.cents;
-    prior->earlier.count += sum.count;
-    prior->earlier.fee_count += sum.fee_count;
-  }
-  cJSON_Delete(root);
-}
-
-ElectricityError query_usage(const UsageSnapshot &source, int64_t now,
-                             UsageResult *out, bool (*cancelled)() = nullptr) {
-  using Error = ElectricityError;
-  const int32_t today = usage::beijing_day(now);
-  if (today < 0) return Error::kInvalidData;
-  const int32_t until = out->history ? today : today - 1;
-  cJSON *root = nullptr, *data = nullptr;
-  const auto result = usage_get(source, out->history, until - usage::kDays + 1,
-                                until, cancelled, &root, &data);
-  if (result != Error::kNone) return result;
-  const bool ok = out->history
-      ? usage::parse_history(data, until, source.room, source.meter, &out->orders)
-      : usage::parse_series(data, until, &out->series, source.room, source.meter);
-  cJSON_Delete(root);
-  if (ok && source.lookback && out->history && !out->orders.count)
-    query_prior_credit(source, today, &out->orders.prior, cancelled);
   return ok ? Error::kNone : Error::kInvalidData;
 }
 
@@ -1745,11 +1712,13 @@ void emit_payment_status(const PaymentSession &session,
 }
 
 bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
-                        String *error) {
-  if (WiFi.status() != WL_CONNECTED) {
+                        String *error, PaymentIssue *issue) {
+  *issue = PaymentIssue::kNetwork;
+  if (!read_online()) {
     *error = "WiFi is not connected";
     return false;
   }
+  *issue = PaymentIssue::kParameters;
   if (!payment_guard::valid_amount(request.amount_cents) ||
       !payment_guard::valid_method(request.method) ||
       !payment_guard::current(request.generation, payment_generation,
@@ -1757,6 +1726,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     *error = "invalid or cancelled payment request";
     return false;
   }
+  *issue = PaymentIssue::kClock;
   if (!ensure_clock(error)) return false;
 
   session->method = request.method;
@@ -1766,12 +1736,14 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   session->room_id = request.room_id;
 
   String token;
+  *issue = PaymentIssue::kLogin;
   if (!login(&token, error)) return false;
 
   cJSON *root = nullptr;
   cJSON *data = nullptr;
   String meter_id;
   String style;
+  *issue = PaymentIssue::kMeter;
   if (!get_room_meter(session->room_id, token, &root, &data, &meter_id,
                       &style, error)) {
     return false;
@@ -1781,12 +1753,18 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   session->meter_id = meter_id;
   cJSON_Delete(root);
   if (!room_ok || !electricity_read::option_fits(meter_id.c_str(), 64) ||
-      style.isEmpty() || style == "-1" || session->meter_id != meter_id ||
+      session->meter_id != meter_id ||
       request.generation != payment_generation) {
     *error = "invalid room or meter response";
     return false;
   }
+  if (style.isEmpty()) {
+    *issue = PaymentIssue::kStyle;
+    *error = "invalid billing style";
+    return false;
+  }
 
+  *issue = PaymentIssue::kBalance;
   if (!api_get("/v3/XINTF/GetReserve", "MeterID=" + url_encode(meter_id), token, &root,
                &data, error)) {
     return false;
@@ -1797,14 +1775,20 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   String last_read_time = json_text(data, "LastQueryDate");
   if (last_read_time.isEmpty()) last_read_time = json_text(data, "readTime");
   cJSON_Delete(root);
-  if (!meter_ok || !isfinite(session->balance_before_yuan) ||
-      last_read_time.isEmpty()) {
+  if (!meter_ok || !isfinite(session->balance_before_yuan)) {
+    if (!meter_ok) *issue = PaymentIssue::kMeter;
     *error = "invalid meter or balance";
+    return false;
+  }
+  if (last_read_time.isEmpty()) {
+    *issue = PaymentIssue::kReadTime;
+    *error = "missing meter read time";
     return false;
   }
 
   // Both channels use the same school order endpoint, so the cooldown also
   // covers a user switching channels while an earlier POST may be in flight.
+  *issue = PaymentIssue::kParameters;
   const String account_password_md5 = kPasswordMd5;
   const String sign_plain =
       "MeterID=" + meter_id + "&Money=" + String(request.amount_cents) +
@@ -1836,6 +1820,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     return false;
   }
   session->post_started = true;
+  *issue = PaymentIssue::kSubmissionUnknown;
   payment_post_ms = millis();
   payment_posted = true;
   if (!http_request(order_url, "POST", "{}", "application/json", token,
@@ -1854,10 +1839,12 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
       message.c_str());
   cJSON_Delete(root);
   if (!accepted) {
+    if (unfinished) *issue = PaymentIssue::kUnfinished;
     *error = unfinished ? "unfinished school order" : "school order not confirmed";
     return false;
   }
 
+  *issue = PaymentIssue::kGateway;
   const int first_pipe = message.indexOf('|');
   const int second_pipe = first_pipe < 0 ? -1 : message.indexOf('|', first_pipe + 1);
   const int third_pipe = second_pipe < 0 ? -1 : message.indexOf('|', second_pipe + 1);
@@ -1883,6 +1870,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
   session->order_id = fields.id;
   if (session->order_id != fields.id || request.generation != payment_generation)
     return false;
+  *issue = PaymentIssue::kQr;
   if (!http_request(gateway_url, "POST", gateway_body,
                     "application/x-www-form-urlencoded", "", &payload,
                     &current_url, error, &session->cookies, true, false)) {
@@ -1906,7 +1894,10 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
                     &current_url, error, &session->cookies)) {
     return false;
   }
-  if (!payment_details_match(*session, payload, error)) return false;
+  if (!payment_details_match(*session, payload, error)) {
+    *issue = PaymentIssue::kGateway;
+    return false;
+  }
   if (request.method == ElectricityPaymentMethod::kAlipay &&
       use_alipay_result(payload, current_url, session)) {
     if (session->channel_query_url.isEmpty()) {
@@ -1953,7 +1944,10 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     if (!request_ok) {
       return false;
     }
-    if (!payment_details_match(*session, payload, error)) return false;
+    if (!payment_details_match(*session, payload, error)) {
+      *issue = PaymentIssue::kGateway;
+      return false;
+    }
     if (request.method == ElectricityPaymentMethod::kAlipay &&
         use_alipay_result(payload, current_url, session)) {
       if (session->channel_query_url.isEmpty()) {
@@ -2467,7 +2461,7 @@ void run_payment(void *parameter) {
   String error;
   lock_school_api();
   result.success = request.generation == payment_generation &&
-                   request_payment_qr(request, &session, &error);
+                   request_payment_qr(request, &session, &error, &result.issue);
   unlock_school_api();
   if (result.success) {
     session.channel_query_url = absolute_url(session.channel_referer,
@@ -2489,9 +2483,22 @@ void run_payment(void *parameter) {
     strlcpy(result.order_id, session.order_id.c_str(), sizeof(result.order_id));
   }
   if (result.success) {
+    result.issue = PaymentIssue::kNone;
     strlcpy(result.qr_text, session.qr_text.c_str(), sizeof(result.qr_text));
   } else {
     result.order_uncertain = session.post_started;
+    // Never downgrade a possible submission to a retryable preparation error.
+    if (!result.order_uncertain) {
+      if (error.startsWith("HTTP 429") || error.startsWith("API 429")) {
+        result.issue = PaymentIssue::kRateLimited;
+      } else if (error.startsWith("HTTP 401") || error.startsWith("HTTP 403")) {
+        result.issue = PaymentIssue::kLogin;
+      } else if (!read_online() || error.startsWith("HTTP -") ||
+                 error.startsWith("HTTP 5") || error.startsWith("HTTP 408") ||
+                 error.startsWith("incomplete response")) {
+        result.issue = PaymentIssue::kNetwork;
+      }
+    }
     strlcpy(result.error, result.order_uncertain
             ? "order status unknown; verify before paying again"
             : "could not prepare order", sizeof(result.error));
@@ -2664,7 +2671,7 @@ bool electricity_take_result(ElectricityResult *result) {
          xQueueReceive(result_queue, result, 0) == pdTRUE;
 }
 
-ElectricityError electricity_start_usage(bool history, bool lookback) {
+ElectricityError electricity_start_usage(bool history) {
   if (usage_running || usage_pending || !electricity_can_change_room())
     return ElectricityError::kOther;
   if (!read_online()) return ElectricityError::kNetwork;
@@ -2678,7 +2685,6 @@ ElectricityError electricity_start_usage(bool history, bool lookback) {
     delete source;
     return ElectricityError::kOther;
   }
-  source->lookback = history && lookback;
   usage_reply = {};
   usage_reply.history = history;
   strlcpy(usage_reply.room, source->room, sizeof(usage_reply.room));

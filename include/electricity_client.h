@@ -32,9 +32,8 @@ struct ElectricityResult {
   char error[160];
 };
 
-// Optional reads against the last successful balance's meter. Only the card
-// may look for an earlier credit when the standard history window is empty.
-// The UI drains this even after leaving the page. Changing rooms discards it.
+// One read-only request per view, sharing the last verified balance scope.
+// Results are drained even after leaving the page and invalidated on room change.
 struct UsageResult {
   char room[32];
   bool history;
@@ -43,7 +42,7 @@ struct UsageResult {
   usage::Series series;
   usage::History orders;
 };
-ElectricityError electricity_start_usage(bool history, bool lookback = false);
+ElectricityError electricity_start_usage(bool history);
 bool electricity_usage_running();
 bool electricity_take_usage(UsageResult *out);
 
@@ -76,10 +75,17 @@ enum class ElectricityPaymentMethod : uint8_t {
   kAlipay,
 };
 
+// Safe display categories only. order_uncertain remains the submission guard.
+enum class PaymentIssue : uint8_t {
+  kNone, kNetwork, kClock, kLogin, kMeter, kStyle, kBalance, kReadTime,
+  kParameters, kRateLimited, kUnfinished, kSubmissionUnknown, kGateway, kQr,
+};
+
 struct ElectricityPaymentResult {
   bool success;
   // A school POST may already have reached the server. Never auto-retry it.
   bool order_uncertain;
+  PaymentIssue issue;
   uint32_t generation;
   char room_id[32];
   ElectricityPaymentMethod method;

@@ -101,7 +101,7 @@ lv_obj_t *payment_form_view = nullptr;
 lv_obj_t *payment_order_view = nullptr;
 lv_obj_t *payment_order_title = nullptr;
 lv_obj_t *payment_order_state = nullptr;
-lv_obj_t *payment_order_steps = nullptr;
+PaymentIssue payment_issue = PaymentIssue::kNone;
 lv_obj_t *payment_order_hint = nullptr;
 lv_obj_t *payment_view_qr_button = nullptr;
 lv_obj_t *payment_new_order_button = nullptr;
@@ -521,6 +521,11 @@ void show_electricity_data(const ElectricityData &data) {
   char value[48];
   snprintf(value, sizeof(value), "%.2f", data.balance_yuan);
   lv_label_set_text(home_balance_value, value);
+  // Reserve space on the right for the estimate, including large balances.
+  const size_t digits = strlen(value);
+  lv_obj_set_style_text_font(electricity_balance_value,
+      digits <= 7 ? &lv_font_montserrat_20 :
+      digits <= 8 ? &lv_font_montserrat_16 : &lv_font_montserrat_14, LV_PART_MAIN);
   lv_label_set_text(electricity_balance_value, value);
   if (isfinite(data.yesterday_kwh)) {
     snprintf(value, sizeof(value), "昨日用量\n%.2f 度", data.yesterday_kwh);
@@ -742,19 +747,22 @@ bool payment_keyboard_is_visible() {
          !lv_obj_has_flag(payment_keyboard, LV_OBJ_FLAG_HIDDEN);
 }
 
-// The summary shares its space with the keypad's editing area or a live
-// order. Keep the amount above y=320 and leave the order layout unchanged.
+// Keep the statistics and the amount visible above the numeric keypad.
+// Only the secondary data row moves out of the way. Order height is fixed.
 void layout_electricity() {
   if (!payment_form_view || !usage_button) return;
-  const bool expanded = payment_keyboard_is_visible() ||
-                        local_payment_stage != LocalPaymentStage::kNone;
-  if (expanded == lv_obj_has_flag(usage_button, LV_OBJ_FLAG_HIDDEN)) return;
-  auto *panel = lv_obj_get_parent(payment_form_view);
-  if (expanded) lv_obj_add_flag(usage_button, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_clear_flag(usage_button, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_set_y(panel, expanded ? 216 : 332);
-  lv_obj_set_height(panel, expanded ? 252 : 136);
-  lv_obj_set_y(payment_form_view, expanded ? 33 : 0);
+  const bool editing = payment_keyboard_is_visible();
+  auto *arrears = lv_obj_get_parent(electricity_arrears_value);
+  auto *refresh = lv_obj_get_parent(electricity_refresh_time_label);
+  if (editing == lv_obj_has_flag(arrears, LV_OBJ_FLAG_HIDDEN)) return;
+  for (auto *row : {arrears, refresh}) {
+    if (editing) lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (editing) lv_obj_clear_flag(usage_button, LV_OBJ_FLAG_CLICKABLE);
+  else lv_obj_add_flag(usage_button, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_y(usage_button, editing ? 142 : 216);
+  lv_obj_set_y(lv_obj_get_parent(payment_form_view), editing ? 258 : 332);
 }
 
 void hide_payment_keyboard() {
@@ -944,13 +952,15 @@ void render_payment_view() {
   }
   lv_label_set_text(payment_order_state, state);
   lv_obj_set_style_text_color(payment_order_state, color(state_color), LV_PART_MAIN);
-  const char *steps =
-      stage == Stage::kUncertain ? "○ 订单创建  ─  ○ 支付确认  ─  ○ 电费到账" :
-      stage == Stage::kRequesting ? "#7DD3FC ● 订单创建#  ─  ○ 支付确认  ─  ○ 电费到账" :
-      stage == Stage::kCredited ? "#4ADE80 ● 订单创建  ─  ● 支付确认  ─  ● 电费到账#" :
-      paid ? "#4ADE80 ● 订单创建  ─  ● 支付确认#  ─  #FBBF24 ○ 电费到账#" :
-             "#4ADE80 ● 订单创建#  ─  #7DD3FC ○ 支付确认#  ─  ○ 电费到账";
-  lv_label_set_text(payment_order_steps, steps);
+  if (stage == Stage::kUncertain) {
+    if (payment_issue == PaymentIssue::kUnfinished)
+      hint = "学校有未完成订单，请先核对";
+    else if (payment_issue == PaymentIssue::kGateway)
+      hint = "网关信息未通过校验，请先核对原订单";
+  } else if (stage == Stage::kInterrupted && !payment_check_pending &&
+             payment_issue == PaymentIssue::kQr) {
+    hint = "取码失败，请核验原订单，勿重复缴费";
+  }
   lv_label_set_text(payment_order_hint, payment_storage_failed ?
                     "订单保存失败，请在学校平台核对" : hint);
   set_button_text(payment_view_qr_button,
@@ -1027,6 +1037,7 @@ void reset_order_ui() {
   payment_qr_encoded = false;
   payment_storage_failed = false;
   local_payment_stage = LocalPaymentStage::kNone;
+  payment_issue = PaymentIssue::kNone;
   render_payment_view();
 }
 
@@ -1083,13 +1094,30 @@ void request_payment(ElectricityPaymentMethod method, uint32_t cents) {
   render_payment_view();
 }
 
+// Only show bounded local messages. Server text can include identifiers.
+const char *payment_failure(PaymentIssue issue) {
+  switch (issue) {
+    case PaymentIssue::kNetwork: return "网络异常，请检查 WiFi";
+    case PaymentIssue::kClock: return "时间未同步，请稍后重试";
+    case PaymentIssue::kLogin: return "学校登录失败，请先刷新电费";
+    case PaymentIssue::kMeter: return "电表未确认，请检查房间";
+    case PaymentIssue::kStyle: return "电表计费类型无效，未提交";
+    case PaymentIssue::kBalance: return "余额查询失败，未提交";
+    case PaymentIssue::kReadTime: return "缺少抄表时间，未提交";
+    case PaymentIssue::kParameters: return "缴费参数无效，未提交";
+    case PaymentIssue::kRateLimited: return "请求频繁，请稍后重试";
+    default: return "缴费准备失败，未提交";
+  }
+}
+
 void receive_payment(const ElectricityPaymentResult &result) {
   if (local_payment_stage != LocalPaymentStage::kRequesting) return;
   set_payment_busy(false);
+  payment_issue = result.issue;
   if (!result.success && !result.order_uncertain) {
     clear_persisted_payment_order();
     reset_order_ui();
-    set_payment_status("申请失败，请检查网络与账号", 0xDC2626);
+    set_payment_status(payment_failure(result.issue), 0xDC2626);
     return;
   }
   if (cached_payment_room_id != result.room_id ||
@@ -2861,6 +2889,22 @@ void create_electricity_screen() {
     lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(card, color(kThemeBorder), LV_PART_MAIN);
   };
+  auto metric = [](lv_obj_t *card, const char *unit, uint32_t ink, int max_width) {
+    auto *value = lv_label_create(card);
+    lv_label_set_text(value, "--.--");
+    lv_obj_set_style_text_font(value, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(value, color(ink), LV_PART_MAIN);
+    lv_obj_set_style_max_width(value, max_width, LV_PART_MAIN);
+    lv_label_set_long_mode(value, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(value, 12, 33);
+    auto *suffix = make_label(card, unit, 12, 36);
+    lv_obj_set_style_text_color(suffix, color(kThemeTextMuted), LV_PART_MAIN);
+    lv_obj_add_event_cb(value, [](lv_event_t *event) {
+      auto *suffix = static_cast<lv_obj_t *>(lv_event_get_user_data(event));
+      lv_obj_set_x(suffix, 12 + lv_obj_get_width(lv_event_get_target(event)) + 5);
+    }, LV_EVENT_SIZE_CHANGED, suffix);
+    return value;
+  };
   lv_obj_t *balance = make_panel(electricity_screen, 16, 68, 216, 66,
                                  kThemeSurface);
   style_data_card(balance);
@@ -2868,41 +2912,20 @@ void create_electricity_screen() {
   balance_status_label = make_label(balance, "", 94, 8);
   lv_obj_set_width(balance_status_label, 110);
   lv_obj_set_style_text_align(balance_status_label, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
-  electricity_balance_value = lv_label_create(balance);
-  lv_label_set_text(electricity_balance_value, "--.--");
-  lv_obj_set_style_text_font(electricity_balance_value, &lv_font_montserrat_20,
-                             LV_PART_MAIN);
-  lv_obj_set_style_text_color(electricity_balance_value, color(kThemeText),
-                              LV_PART_MAIN);
-  lv_obj_set_pos(electricity_balance_value, 12, 33);
-  lv_obj_t *balance_unit = make_label(balance, "元", 112, 39);
-  lv_obj_set_style_text_color(balance_unit, color(kThemeTextMuted), LV_PART_MAIN);
+  electricity_balance_value = metric(balance, "元", kThemeText, 84);
+  lv_obj_add_event_cb(balance, usage_view::draw_remaining, LV_EVENT_DRAW_MAIN, nullptr);
 
   lv_obj_t *usage = make_panel(electricity_screen, 248, 68, 216, 66,
                                kThemeSurface);
   style_data_card(usage);
   make_label(usage, "昨日用量", 12, 8);
-  electricity_usage_value = lv_label_create(usage);
-  lv_label_set_text(electricity_usage_value, "--.--");
-  lv_obj_set_style_text_font(electricity_usage_value, &lv_font_montserrat_20,
-                             LV_PART_MAIN);
-  lv_obj_set_style_text_color(electricity_usage_value, color(kThemeText),
-                              LV_PART_MAIN);
-  lv_obj_set_pos(electricity_usage_value, 12, 33);
-  make_label(usage, "度", 112, 39);
+  electricity_usage_value = metric(usage, "度", kThemeText, 168);
 
   lv_obj_t *arrears = make_panel(electricity_screen, 16, 142, 216, 66,
                                  kThemeSurface);
   style_data_card(arrears);
   make_label(arrears, "历史欠费", 12, 8);
-  electricity_arrears_value = lv_label_create(arrears);
-  lv_label_set_text(electricity_arrears_value, "--.--");
-  lv_obj_set_style_text_font(electricity_arrears_value, &lv_font_montserrat_20,
-                             LV_PART_MAIN);
-  lv_obj_set_style_text_color(electricity_arrears_value, color(kThemeSuccess),
-                              LV_PART_MAIN);
-  lv_obj_set_pos(electricity_arrears_value, 12, 33);
-  make_label(arrears, "元", 112, 39);
+  electricity_arrears_value = metric(arrears, "元", kThemeSuccess, 168);
 
   lv_obj_t *refresh = make_panel(electricity_screen, 248, 142, 216, 66,
                                  kThemeSurface);
@@ -2914,11 +2937,10 @@ void create_electricity_screen() {
   lv_obj_set_style_text_color(electricity_refresh_time_label, color(kThemeText),
                               LV_PART_MAIN);
 
-  usage_button = make_panel(electricity_screen, 16, 216, 448, 108, 0x132D40);
+  usage_button = make_panel(electricity_screen, 16, 216, 448, 108, kThemeSurface);
+  style_data_card(usage_button);
   lv_obj_add_flag(usage_button, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_style_border_width(usage_button, 1, LV_PART_MAIN);
-  lv_obj_set_style_border_color(usage_button, color(0x296080), LV_PART_MAIN);
-  lv_obj_set_style_bg_color(usage_button, color(0x1A4661), LV_STATE_PRESSED);
+  lv_obj_set_style_bg_color(usage_button, color(kThemePressed), LV_STATE_PRESSED);
   lv_obj_add_event_cb(usage_button, usage_view::draw_summary, LV_EVENT_DRAW_MAIN, nullptr);
   lv_obj_add_event_cb(usage_button, usage_view::open, LV_EVENT_CLICKED, nullptr);
 
@@ -2991,37 +3013,27 @@ void create_electricity_screen() {
 
   payment_order_view = lv_obj_create(payment_panel);
   lv_obj_set_pos(payment_order_view, 0, 0);
-  lv_obj_set_size(payment_order_view, 446, 250);
+  lv_obj_set_size(payment_order_view, 446, 134);
   lv_obj_clear_flag(payment_order_view, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_bg_opa(payment_order_view, LV_OPA_TRANSP, LV_PART_MAIN);
   lv_obj_set_style_border_width(payment_order_view, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(payment_order_view, 0, LV_PART_MAIN);
-  payment_order_title = make_label(payment_order_view, "当前缴费", 16, 16);
-  lv_obj_set_size(payment_order_title, 410, 22);
+  payment_order_title = make_label(payment_order_view, "当前缴费", 16, 7);
+  lv_obj_set_size(payment_order_title, 414, 20);
   lv_label_set_long_mode(payment_order_title, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_text_color(payment_order_title, color(kThemeText),
-                              LV_PART_MAIN);
-  payment_order_state = make_label(payment_order_view, "等待扫码付款", 16, 52);
-  lv_obj_set_width(payment_order_state, 416);
-  payment_order_steps =
-      make_label(payment_order_view,
-                 "● 订单创建  ─  ○ 支付确认  ─  ○ 电费到账", 16, 88);
-  lv_obj_set_width(payment_order_steps, 416);
-  lv_label_set_recolor(payment_order_steps, true);
-  lv_obj_set_style_text_color(payment_order_steps, color(kThemeTextMuted),
-                              LV_PART_MAIN);
-  payment_order_hint = make_label(payment_order_view,
-                                  "关闭二维码不会停止后台查询", 16, 126);
-  lv_obj_set_width(payment_order_hint, 416);
+  lv_obj_set_style_text_color(payment_order_title, color(kThemeText), LV_PART_MAIN);
+  payment_order_state = make_label(payment_order_view, "等待扫码付款", 16, 30);
+  lv_obj_set_width(payment_order_state, 414);
+  payment_order_hint = make_label(payment_order_view, "", 16, 53);
+  lv_obj_set_width(payment_order_hint, 414);
   lv_label_set_long_mode(payment_order_hint, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_text_color(payment_order_hint, color(kThemeTextSubtle),
-                              LV_PART_MAIN);
+  lv_obj_set_style_text_color(payment_order_hint, color(kThemeTextSubtle), LV_PART_MAIN);
   payment_view_qr_button =
-      make_button(payment_order_view, "查看二维码", 16, 178, 200, 56, true);
+      make_button(payment_order_view, "查看二维码", 16, 78, 198, 46, true);
   lv_obj_add_event_cb(payment_view_qr_button, payment_view_qr_event,
                       LV_EVENT_CLICKED, nullptr);
   payment_new_order_button =
-      make_button(payment_order_view, "新建缴费", 232, 178, 200, 56, false);
+      make_button(payment_order_view, "新建缴费", 232, 78, 198, 46, false);
   lv_obj_add_event_cb(payment_new_order_button, payment_new_order_event,
                       LV_EVENT_CLICKED, nullptr);
   lv_obj_add_flag(payment_order_view, LV_OBJ_FLAG_HIDDEN);

@@ -141,14 +141,11 @@ struct Backend {
 } api;
 struct StatisticsBackend {
   int calls = 0;
-  bool lookback = false;
   bool running = false, ready = false;
   UsageResult result{};
 } stats;
-ElectricityError electricity_start_usage(bool history, bool lookback) {
+ElectricityError electricity_start_usage(bool history) {
   assert(!stats.running && !stats.ready && !api.paying && !api.fetching && !api.querying);
-  assert(!lookback || history);
-  stats.lookback = lookback;
   stats.result = {};
   strlcpy(stats.result.room, api.room.c_str(), sizeof(stats.result.room));
   stats.result.history = history;
@@ -554,7 +551,9 @@ void statistics() {
   assert(wechat_pay_button->coords.y2 < 468 && alipay_pay_button->coords.y2 < 468);
   tap(payment_amount_input);
   page::poll();
-  assert(!lv_obj_is_visible(usage_button) && payment_keyboard_is_visible());
+  assert(lv_obj_is_visible(usage_button) && payment_keyboard_is_visible());
+  assert(usage_button->coords.y2 < payment_amount_input->coords.y1);
+  assert(lv_obj_get_height(lv_obj_get_parent(payment_form_view)) == 136);
   assert(payment_amount_input->coords.y2 < payment_keyboard->coords.y1);
   assert(stats.calls == 0);
   tap(370, 380);
@@ -601,30 +600,28 @@ void statistics() {
   log.count = 6;
   for (int i = 0; i < 6; ++i) {
     auto &order = log.orders[i];
-    order.day = log.end_day - 6 - i * 4;
+    order.day = log.end_day - 6 - i * 45;
     order.minute = 580 + i * 143;
     order.cents = 1000 + 500 * (i % 3);
   }
   deliver_stats();
-  const auto &recent = page::state.orders.orders[0];
   assert(page::remaining_days() > 0 && page::daily_current() && page::history_current());
-  auto avg = usage::since_charge_averages(page::state.daily.data, recent, log.end_day);
-  assert(avg.centi_kwh > 0 && avg.cents > 0);
+  auto month = usage::month_stats(page::state.daily.data, log.end_day);
+  if (usage::month_days(log.end_day)) assert(month.avg_kwh > 0 && month.avg_fee > 0);
   assert(!api.orders && stats.calls == 2 && api.fetches == reads);
   char day[11], stamp[32];
   usage::date_text(log.end_day, day);
   snprintf(stamp, sizeof(stamp), "%s 18:38:58", day);
   lv_label_set_text(electricity_refresh_time_label, stamp);
   screen("card");
-  assert(stats.lookback);
   auto backup = page::state.orders;
   page::state.orders.orders[0].day = log.end_day;
   page::state.dirty = true;
   page::poll();
   screen("card-recent");
   auto &record = page::state.orders;
-  record.count = 0;
-  record.prior = {log.end_day, {log.end_day - 41, 12345, 720}, {5000, 2900, 10, 10}};
+  record.count = 1;
+  record.orders[0] = {log.end_day - 141, 12345, 720};
   page::state.dirty = true;
   page::poll();
   screen("card-older");
@@ -728,7 +725,7 @@ void statistics() {
   assert(stats.running && !stats.result.history);
   daily_sample();
   deliver_stats();
-  assert(stats.running && stats.result.history && stats.lookback);
+  assert(stats.running && stats.result.history);
   stats.result.orders = backup;
   deliver_stats();
   assert(page::history_current() && page::daily_current() && !stats.running);
@@ -792,7 +789,7 @@ void restart_session() {
 void type_amount() {
   tap(payment_amount_input);
   assert(payment_keyboard_is_visible());
-  assert(!lv_obj_is_visible(usage_button) && payment_amount_input->coords.y2 < 320);
+  assert(lv_obj_is_visible(usage_button) && payment_amount_input->coords.y2 < 320);
   screen("keypad");
   for (lv_point_t key : {lv_point_t{48, 340}, {145, 340}, {242, 455}, {243, 340}, {48, 380}})
     tap(key.x, key.y);
@@ -832,6 +829,8 @@ void first_payment() {
   assert(payment_status_label->coords.y2 < wechat_pay_button->coords.y1);
   writable = true;
   submit(wechat_pay_button);
+  screen("requesting");
+  assert(lv_obj_is_visible(usage_button) && payment_order_view->coords.y1 == 333);
   qr();
   screen("qr");
   // The rendered test symbol needs a white quiet zone on a dark screen.
@@ -846,7 +845,9 @@ void first_payment() {
   tap(340, 440);
   assert(!lv_obj_is_visible(payment_qr_overlay));
   screen("waiting");
-  assert(!lv_obj_is_visible(usage_button) && payment_order_view->coords.y1 == 217);
+  assert(lv_obj_is_visible(usage_button) && payment_order_view->coords.y1 == 333);
+  assert(lv_obj_get_height(lv_obj_get_parent(payment_order_view)) == 136);
+  assert(payment_order_hint->coords.y2 < payment_view_qr_button->coords.y1);
   tap(payment_view_qr_button);
   assert(encodes == 1 && lv_obj_is_visible(payment_qr_overlay));
   status(State::kCredited, true);
@@ -871,6 +872,7 @@ void first_payment() {
   balance(48.84f);
   assert(flash["payment"].empty() && local_payment_stage == Stage::kCredited);
   screen("credited");
+  assert(lv_obj_is_visible(usage_button) && payment_order_view->coords.y1 == 333);
   tap(payment_new_order_button);
   assert(local_payment_stage == Stage::kNone);
   puts("WeChat: cancel, failed save, QR, 60 countdowns + reopen (1 encode), paid, offline, state reload, one read, credit: PASS");
@@ -910,16 +912,32 @@ void interrupted() {
   assert(flash["payment"].empty() && local_payment_stage == Stage::kNone);
   submit(alipay_pay_button);
   api.qr.success = false;
+  api.qr.issue = PaymentIssue::kQr;
   api.qr.order_uncertain = true;
   api.qr_ready = true;
   poll_payment();
   assert(local_payment_stage == Stage::kInterrupted && !payment_qr_available());
+  screen("qr-error");
+  assert(lv_obj_is_visible(usage_button) && strstr(lv_label_get_text(payment_order_hint), "取码失败"));
   tap(payment_view_qr_button);
   status(State::kCredited);
   balance(73.52f);
   tap(payment_new_order_button);
   assert(api.orders == 4);
   puts("Alipay, interrupted session, explicit verification, failure before/after order ID and manual dismissal: PASS");
+}
+void rejected_before_submission() {
+  submit(wechat_pay_button);
+  api.paying = false;
+  api.qr = {};
+  api.qr.issue = PaymentIssue::kStyle;
+  api.qr_ready = true;
+  poll_payment();
+  screen("preflight-error");
+  assert(local_payment_stage == Stage::kNone && !payment_qr_available());
+  assert(lv_obj_is_visible(usage_button) && flash["payment"].empty());
+  assert(strstr(lv_label_get_text(payment_status_label), "未提交"));
+  assert(payment_status_label->coords.y2 < wechat_pay_button->coords.y1);
 }
 void cycles() {
   lv_mem_monitor_t used{};
@@ -972,6 +990,7 @@ int main() {
   statistics();
   first_payment();
   interrupted();
+  rejected_before_submission();
   cycles();
   week();
 }

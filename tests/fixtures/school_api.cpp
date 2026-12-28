@@ -245,6 +245,30 @@ int main() {
   String meter_id;
   ok("GetRoomMeterInfo", R"("meterList":[{"meterId":"water","conType":"水"}])");
   assert(!get_room_meter("A", "test", &root, &data, &meter_id, nullptr, &err));
+  // Only a real numeric or string -1 may enable that billing style.
+  // A missing/invalid value still permits a read, but cannot start a payment.
+  auto check_style = [&](const char *raw, const char *expected) {
+    String fragment = R"("meterList":[{"meterId":"x1","meterType":"电表")";
+    if (raw) {
+      fragment += ",\"style\":";
+      fragment += raw;
+    }
+    fragment += "}]";
+    ok("GetRoomMeterInfo", fragment.c_str());
+    String style = "stale";
+    assert(get_room_meter("A", "test", &root, &data, &meter_id, &style, &err));
+    assert(meter_id == "x1" && style == expected);
+    cJSON_Delete(root);
+  };
+  check_style("-1", "-1");
+  check_style(R"("-1")", "-1");
+  check_style("0", "0");
+  check_style(R"("27")", "27");
+  check_style("2147483647", "2147483647");
+  check_style(nullptr, "");
+  for (const char *bad : {"null", "false", "{}", "[]", "-2", "1.5", "2147483648",
+                          R"("")", R"("-2")", R"("1x")", R"("2147483648")"})
+    check_style(bad, "");
   ok("GetRoomMeterInfo", R"("meterList":[{"meterId":"M1","conType":"电"},{"meterId":"M2","state":"电表"}])");
   assert(!get_room_meter("A", "test", &root, &data, &meter_id, nullptr, &err));
   respond("GetRoomMeterInfo", 200, R"({"Code":0,"Data":{"Result":0}})", 8000);
@@ -285,7 +309,7 @@ int main() {
   read_session.token = "different-session";
   tick += electricity_read::kSessionMs + 1;
   const char *series = "GetMeterDayValue?MeterID=x1&startDate=2025-12-03&endDate=2026-01-01";
-  const char *history = "GetRoomOrderHistory?RoomID=A&StudentId=&MeterID=x1&startdate=2025-12-04&enddate=2026-01-02";
+  const char *history = "GetRoomOrderHistory?RoomID=A&StudentId=&MeterID=x1&startdate=2025-01-03&enddate=2026-01-02";
   UsageResult usage_result{};
   assert(query_usage(snapshot, midnight, &usage_result, [] { return true; }) == E::kOther);
   ok(series, R"("roomId":"B","DayValues":[{"curDayTime":"2026-01-01","dayValue":"2.30","dw":"度"}])");
@@ -297,63 +321,21 @@ int main() {
   ok(history, R"("orderInfoList":[])");
   assert(query_usage(snapshot, midnight, &usage_result) == E::kNone);
   assert(usage_result.orders.count == 0);
-  assert(!usage_result.orders.prior.as_of && wire.empty());
-
-  UsageSnapshot card = snapshot;
-  card.lookback = true;
-  const int32_t today = usage::beijing_day(midnight);
-  const char *older = "GetRoomOrderHistory?RoomID=A&StudentId=&MeterID=x1&startdate=2025-09-05&enddate=2025-12-03";
-  const char *earlier = "GetMeterDayValue?MeterID=x1&startDate=2025-10-05&endDate=2025-12-02";
-  const char *empty = R"("orderInfoList":[])";
-  const char *prior_orders = R"("orderInfoList":[
-    {"orderTime":"2025-09-05","orderState":"成功","orderMoney":"5.00"},
-    {"orderTime":"2025-10-04 18:27","orderState":"成功","orderMoney":"8.90"},
-    {"orderTime":"2025-12-02","orderState":"未到账","orderMoney":"9.99"},
-    {"orderTime":"2025-12-03","roomId":"B","orderState":"成功","orderMoney":"1"},
-    {"orderTime":"2025-12-04","orderState":"成功","orderMoney":"8"}
-  ])";
-  ok(history, R"("orderInfoList":[{"orderTime":"2025-12-04","orderState":"成功","orderMoney":1}])");
-  assert(query_usage(card, midnight, &usage_result) == E::kNone);
-  auto &prior = usage_result.orders.prior;
-  assert(usage_result.orders.count == 1 && !prior.as_of && wire.empty());
-  ok(history, empty);
-  ok(older, empty);
-  assert(query_usage(card, midnight, &usage_result) == E::kNone);
-  assert(!usage_result.orders.count && prior.as_of == today && !prior.last.day);
-  ok(history, empty);
-  ok(older, R"("orderInfoList":[{"orderTime":"2025-12-02","orderState":"成功","orderMoney":2}])");
-  assert(query_usage(card, midnight, &usage_result) == E::kNone);
-  assert(prior.last.day == today - 31 && !prior.earlier.count && wire.empty());
-  ok(history, empty);
-  ok(older, prior_orders);
-  ok(earlier, R"("DayValues":[
-    {"curDayTime":"2025-10-04","dayValue":99,"dayUseMeony":50},
-    {"curDayTime":"2025-10-05","dayValue":1,"dayUseMeony":"0.58"},
-    {"curDayTime":"2025-10-31","dayValue":5,"dayUseMeony":3},
-    {"curDayTime":"2025-10-31","dayValue":5,"dayUseMeony":3},
-    {"curDayTime":"2025-11-02","dayValue":2},
-    {"curDayTime":"2025-11-03","dayValue":3,"dayUseMeony":1},
-    {"curDayTime":"2025-12-02","dayValue":4,"dayUseMeony":2},
-    {"curDayTime":"2025-12-03","dayValue":99,"dayUseMeony":50}
+  assert(wire.empty());
+  // Recent and older records are returned by the same request. Dates may be
+  // unpadded and the history endpoint uses a separate dispatch status.
+  ok(history, R"("orderInfoList":[
+    {"orderTime":"2025/1/2 22:30:00","orderMoney":"18.00","orderState":"已下发"},
+    {"orderTime":"2025/1/3 9:20:00","orderMoney":"12.00","orderState":"已下发"},
+    {"orderTime":"2025/11/1 8:00:16","orderMoney":"9.00","orderState":"已下发"},
+    {"orderTime":"2026/1/1 12:00:16","orderMoney":"3.00","orderState":"已下发"},
+    {"orderTime":"2026/1/2 10:40:00","orderMoney":"10.00","orderState":"已退款"}
   ])");
-  assert(query_usage(card, midnight, &usage_result) == E::kNone);
-  assert(!usage_result.orders.count && prior.as_of == today && prior.last.day == today - 90);
-  assert(prior.last.minute == 1107 && prior.last.cents == 890);
-  assert(prior.earlier.count == 4 && prior.earlier.centi_kwh == 1000);
-  assert(prior.earlier.fee_count == 3 && prior.earlier.cents == 358);
-  ok(history, empty);
-  ok(older, prior_orders);
-  respond(earlier, 200, std::string(65537, ' '));
-  assert(query_usage(card, midnight, &usage_result) == E::kNone);
-  assert(!usage_result.orders.count && prior.last.cents == 890 && !prior.earlier.count);
-  ok(history, empty);
-  respond(older, 429);
-  assert(query_usage(card, midnight, &usage_result) == E::kNone);
-  assert(!usage_result.orders.count && !prior.as_of && wire.empty());
-  query_prior_credit(card, today, &prior, [] { return true; });
-  assert(!prior.as_of && wire.empty());
-  respond(history, 429);
-  assert(query_usage(card, midnight, &usage_result) == E::kRateLimited && wire.empty());
+  assert(query_usage(snapshot, midnight, &usage_result) == E::kNone && wire.empty());
+  const auto &orders = usage_result.orders;
+  assert(orders.count == 3 && orders.orders[0].cents == 300);
+  assert(orders.orders[1].minute == 480 && orders.orders[2].cents == 1200);
+  assert(!payment_guard::credited_state("已下发"));
   respond(history, 401);
   assert(query_usage(snapshot, midnight, &usage_result) == E::kAuthentication);
   respond(history, 429);
