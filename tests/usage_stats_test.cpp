@@ -68,76 +68,59 @@ void aggregate_cases() {
   assert(estimated_days(s, 1.00f) == -1);
 }
 
-void since_charge_cases() {
-  const int32_t today = calendar::day_number(2024, 3, 2);
+void month_cases() {
   Series s{};
-  s.end_day = today - 1;
-  for (Day &day : s.days) day = Day{-1, -1};
-  Order latest{calendar::day_number(2024, 2, 28), 1000, 1439};
-  assert(since_charge_average(s, latest, today) == -1);
-  assert(since_charge_fee(s, latest, today) == -1);
-  s.days[27] = Day{99999, 1}; // Recharge day is excluded.
-  s.days[28] = Day{201, -1};  // Missing daily fees don't affect kWh.
+  const int32_t march = beijing_day(1709222400LL);  // Local March 1, 2024.
+  auto unavailable = [&s](int32_t today) {
+    const MonthStats m = month_stats(s, today);
+    assert(m.kwh == -1 && m.fee == -1 && m.avg_kwh == -1 && m.avg_fee == -1);
+  };
+
+  for (Day &d : s.days) d = Day{200, 110};
+  s.end_day = march - 1;  // Leap day falls in the previous month.
+  unavailable(march);
+  unavailable(march + 1);  // Stale end date.
+  unavailable(march - 1);  // Unexpected future end date.
+  unavailable(-1);
+  unavailable(INT32_MIN);
+  unavailable(INT32_MAX);
+
+  s.end_day = march;
   s.days[29] = Day{0, 0};
-  assert(since_charge_average(s, latest, today) == 101);
-  assert(since_charge_fee(s, latest, today) == -1);
+  MonthStats m = month_stats(s, march + 1);
+  assert(m.kwh == 0 && m.avg_kwh == 0 && m.fee == 0 && m.avg_fee == 0);
+
+  s.end_day = march + 1;
+  s.days[28] = Day{201, -1};
+  m = month_stats(s, march + 2);
+  assert(m.kwh == 201 && m.avg_kwh == 101 && m.fee == -1 && m.avg_fee == -1);
   s.days[28] = Day{-1, 117};
-  assert(since_charge_average(s, latest, today) == -1);
-  assert(since_charge_fee(s, latest, today) == 59);
-  s.days[28] = Day{201, 117};
-  const ChargeAverages both = since_charge_averages(s, latest, today);
-  assert(both.centi_kwh == 101 && both.cents == 59);
-  ++latest.day;
-  assert(since_charge_average(s, latest, today) == 0);
-  assert(since_charge_fee(s, latest, today) == 0);
-  for (latest.day = today - 1; latest.day <= today + 1; ++latest.day) {
-    assert(since_charge_average(s, latest, today) == -1);
-    assert(since_charge_fee(s, latest, today) == -1);
-  }
-  const int32_t january = calendar::day_number(2025, 1, 3);
+  m = month_stats(s, march + 2);
+  assert(m.kwh == -1 && m.avg_kwh == -1 && m.fee == 117 && m.avg_fee == 59);
+  s.days[28] = Day{-1, -1};
+  unavailable(march + 2);
+
+  // Only the three completed days in January count; exclude December.
+  const int32_t january = calendar::day_number(2025, 1, 4);
   s.end_day = january - 1;
-  latest = Order{calendar::day_number(2024, 12, 30), 100, 0xffff};
-  s.days[27] = Day{100, -1};
-  assert(since_charge_average(s, latest, january) == 100);
-  s.days[28].centi_kwh = -1;
-  assert(since_charge_average(s, latest, january) == -1);
-  for (Day &day : s.days) day = Day{INT32_MAX, INT32_MAX};
-  latest.day = s.end_day - kDays;
-  assert(since_charge_average(s, latest, january) == INT32_MAX);
-  assert(since_charge_fee(s, latest, january) == INT32_MAX);
-  assert(since_charge_fee(s, latest, january + 1) == -1);
-  assert(since_charge_average(s, latest, january + 1) == -1);
-  assert(since_charge_average(s, latest, january - 1) == -1);
-  assert(since_charge_average(s, latest, -1) == -1);
-  assert(since_charge_average(s, latest, INT32_MIN) == -1);
-  assert(since_charge_average(s, Order{}, january) == -1);
-  --latest.day;
-  assert(since_charge_average(s, latest, january) == -1);
-  for (Day &day : s.days) day = Day{123, 50};
-  PriorCredit old{january, latest, {154, 81, 1, 1}};
-  auto extended = since_charge_averages(s, latest, january, &old);
-  assert(extended.centi_kwh == 124 && extended.cents == 51);
-  old.earlier.fee_count = 0;
-  extended = since_charge_averages(s, latest, january, &old);
-  assert(extended.centi_kwh == 124 && extended.cents == -1);
-  --old.as_of;
-  assert(since_charge_averages(s, latest, january, &old).centi_kwh == -1);
-  latest.day = january - 119;
-  old = PriorCredit{january, latest, {88 * 123, 88 * 50, 88, 88}};
-  extended = since_charge_averages(s, latest, january, &old);
-  assert(extended.centi_kwh == 123 && extended.cents == 50);
-  assert(since_charge_fee(s, latest, january) == -1);
-  latest.day = INT32_MIN;
-  assert(since_charge_average(s, latest, january) == -1);
-  latest = Order{january - 2, 100, 1440};
-  assert(since_charge_average(s, latest, january) == -1);
-  latest = Order{january - 2, 0, 0};
-  assert(since_charge_average(s, latest, january) == -1);
+  s.days[27] = Day{301, 158};
+  s.days[28] = Day{0, 0};
+  m = month_stats(s, january);
+  assert(m.kwh == 301 && m.avg_kwh == 100 && m.fee == 158 && m.avg_fee == 53);
+
+  // A 31st has exactly 30 complete days. Totals need more than 32 bits.
+  for (Day &d : s.days) d = Day{INT32_MAX, INT32_MAX};
+  s.end_day = march + 29;
+  m = month_stats(s, march + 30);
+  assert(m.kwh == 30LL * INT32_MAX && m.avg_kwh == INT32_MAX);
+  assert(m.fee == 30LL * INT32_MAX && m.avg_fee == INT32_MAX);
+  s.days[0] = Day{-1, -1};
+  unavailable(march + 30);
 }
 
 int main() {
   calendar_cases();
   aggregate_cases();
-  since_charge_cases();
-  puts("PASS usage calendar, complete-day totals, post-credit average, sparse fees and estimate");
+  month_cases();
+  puts("PASS usage calendar, complete-day totals, monthly averages, sparse fees and estimate");
 }

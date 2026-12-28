@@ -86,26 +86,48 @@ template<typename T> int xQueueReceive(Mailbox<T> *q, T *data, int) {
 using CookieJar = std::vector<int>;
 constexpr char kAccountId[] = "test", kPasswordMd5[] = "dummy";
 constexpr char kApiBase[] = "http://test.invalid";
-String md5_hex(const String &) { return std::string(32, '0'); }
+enum class Scenario {
+  kPay, kConflict, kTimeout, kMismatch, kBadEndpoint, kCancel,
+  kClock, kLogin, kLimited, kHttpLimited, kNetwork, kNoStyle, kOtherRoom, kOtherMeter,
+  kNoBalance, kNoReadTime, kNoSignature,
+};
+Scenario scenario;
+String md5_hex(const String &plain) {
+  assert(plain.indexOf("&Style=-1&LastReadTime=test&") >= 0);
+  return scenario == Scenario::kNoSignature ? "" : std::string(32, '0');
+}
 bool read_online() { return true; }
 String local_date(time_t) { return "2026-01-01"; }
-bool ensure_clock(String *) { return true; }
+bool ensure_clock(String *) { return scenario != Scenario::kClock; }
 String url_encode(String s) { return s; }
-bool login(String *token, String *) { assert(locked); *token = "fake"; return true; }
+bool login(String *token, String *error) {
+  assert(locked);
+  if (scenario == Scenario::kLimited) { *error = "API 429"; return false; }
+  *token = "fake";
+  return scenario != Scenario::kLogin;
+}
 bool get_room_meter(String room, String, cJSON **root, cJSON **data,
                     String *meter, String *style, String *) {
   assert(locked && room == "R1");
-  *root = *data = cJSON_Parse(R"({"RoomID":"R1"})");
+  *root = *data = cJSON_Parse(scenario == Scenario::kOtherRoom ?
+      R"({"RoomID":"R2"})" : R"({"RoomID":"R1"})");
   *meter = "M1";
-  if (style) *style = "1";
+  if (style) *style = scenario == Scenario::kNoStyle ? "" : "-1";
   return true;
 }
 String history;
 unsigned posts = 0, reads = 0;
-bool api_get(String path, String query, String, cJSON **root, cJSON **data, String *) {
+bool api_get(String path, String query, String, cJSON **root, cJSON **data, String *error) {
   assert(locked);
   if (path.endsWith("GetReserve")) {
+    if (scenario == Scenario::kHttpLimited || scenario == Scenario::kNetwork) {
+      *error = scenario == Scenario::kHttpLimited ? "HTTP 429 at test" : "HTTP -11 at test";
+      return false;
+    }
     *root = *data = cJSON_Parse(R"({"remainPower":"22.00","readTime":"test"})");
+    if (scenario == Scenario::kOtherMeter) cJSON_AddStringToObject(*data, "meterId", "M2");
+    if (scenario == Scenario::kNoBalance) cJSON_DeleteItemFromObject(*data, "remainPower");
+    if (scenario == Scenario::kNoReadTime) cJSON_DeleteItemFromObject(*data, "readTime");
   } else {
     assert(path.endsWith("GetRoomOrderHistory") && query.indexOf("RoomID=R1") >= 0);
     ++reads;
@@ -123,8 +145,6 @@ String html_attribute(String, String) { return ""; }
 String build_form_body(String) { return ""; }
 void debug_payment_page(const char *, String, String) {}
 template<class... T> bool http_request_manual_redirects(T...) { abort(); }
-enum class Scenario { kPay, kConflict, kTimeout, kMismatch, kBadEndpoint, kCancel };
-Scenario scenario;
 bool payment_status_origin(const String &url, const String &referer) {
   return scenario != Scenario::kBadEndpoint && !url.empty() && !referer.empty();
 }
@@ -135,6 +155,7 @@ bool http_request(String url, String method, String body, String, String token,
   if (!token.empty()) {
     ++posts;
     assert(locked && method == "POST" && url.indexOf("Money=1230&") >= 0);
+    assert(url.indexOf("&Style=-1&LastReadTime=test&") >= 0);
     assert(url.indexOf("repeatPay=true") >= 0);
     if (scenario == Scenario::kTimeout) return false;
     if (scenario == Scenario::kCancel) electricity_cancel_payment_monitor();
@@ -178,12 +199,32 @@ int main() {
   Status status{};
   Result result{};
   for (Method method : {Method::kWechat, Method::kAlipay}) {
+    const unsigned before = posts;
+    auto preflight = [&](Scenario s, PaymentIssue issue) {
+      scenario = s;
+      assert(electricity_start_payment(method, 1230));
+      assert(electricity_take_payment_result(&result));
+      assert(!result.success && !result.order_uncertain && result.issue == issue);
+      assert(!result.order_id[0] && !result.qr_text[0] && posts == before);
+    };
+    preflight(Scenario::kClock, PaymentIssue::kClock);
+    preflight(Scenario::kLogin, PaymentIssue::kLogin);
+    preflight(Scenario::kLimited, PaymentIssue::kRateLimited);
+    preflight(Scenario::kHttpLimited, PaymentIssue::kRateLimited);
+    preflight(Scenario::kNetwork, PaymentIssue::kNetwork);
+    preflight(Scenario::kNoStyle, PaymentIssue::kStyle);
+    preflight(Scenario::kOtherRoom, PaymentIssue::kMeter);
+    preflight(Scenario::kOtherMeter, PaymentIssue::kMeter);
+    preflight(Scenario::kNoBalance, PaymentIssue::kBalance);
+    preflight(Scenario::kNoReadTime, PaymentIssue::kReadTime);
+    preflight(Scenario::kNoSignature, PaymentIssue::kParameters);
     scenario = Scenario::kPay;
     seen.clear();
     assert(electricity_start_payment(method, 1230));
     assert(!electricity_take_payment_status(&status));
     assert(!electricity_can_change_room());
     assert(electricity_take_payment_result(&result) && result.success);
+    assert(result.issue == PaymentIssue::kNone && posts == before + 1);
     assert(!result.order_uncertain && strcmp(result.order_id, id) == 0);
     assert(electricity_take_payment_status(&status) && status.channel_confirmed);
     assert(status.state == State::kCredited && result.generation == status.generation);
@@ -193,16 +234,20 @@ int main() {
     tick += 60000;
   }
   assert(posts == 2 && reads == 2);
-  for (Scenario s : {Scenario::kConflict, Scenario::kTimeout, Scenario::kMismatch,
-                     Scenario::kBadEndpoint}) {
+  auto unconfirmed = [&](Scenario s, PaymentIssue issue) {
     scenario = s;
     const unsigned before = posts;
     assert(electricity_start_payment(Method::kWechat, 1230));
     assert(electricity_take_payment_result(&result));
     assert(!result.success && result.order_uncertain && !result.qr_text[0]);
+    assert(result.issue == issue);
     assert(posts == before + 1 && reads == 2);
     tick += 60000;
-  }
+  };
+  unconfirmed(Scenario::kConflict, PaymentIssue::kUnfinished);
+  unconfirmed(Scenario::kTimeout, PaymentIssue::kSubmissionUnknown);
+  unconfirmed(Scenario::kMismatch, PaymentIssue::kGateway);
+  unconfirmed(Scenario::kBadEndpoint, PaymentIssue::kQr);
   scenario = Scenario::kCancel;
   assert(electricity_start_payment(Method::kWechat, 1230));
   assert(!electricity_take_payment_result(&result));

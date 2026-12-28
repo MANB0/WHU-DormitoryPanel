@@ -69,7 +69,7 @@ void scoped_rows() {
   assert(!parse_history(data.json, today, "", "42", &h));
   assert(!parse_history(data.json, today, "R1", nullptr, &h));
   assert(parse_history(data.json, today, "R1", "42", &h));
-  assert(h.count == 0 && !h.truncated);
+  assert(h.count == 0 && !h.truncated && !h.incomplete);
 }
 
 void charges() {
@@ -96,15 +96,73 @@ void charges() {
   ]})");
   History h{};
   assert(parse_history(data.json, today, "R1", "M1", &h));
-  assert(h.end_day == today && h.count == 6 && !h.truncated);
+  assert(h.end_day == today && h.count == 7 && !h.truncated && h.incomplete);
   assert(h.orders[0].day == today && h.orders[0].minute == 421 && h.orders[0].cents == 450);
   assert(h.orders[1].minute == 365 && h.orders[1].cents == 2);
   assert(h.orders[2].minute == 365 && h.orders[2].cents == 1);
   assert(h.orders[3].minute == 0 && h.orders[3].cents == 340);
   assert(h.orders[4].minute == 0xffff && h.orders[4].cents == 200);
-  assert(h.orders[5].day == today - 29 && h.orders[5].cents == 123);
+  // A journal equal to a different day's order ID is not a duplicate.
+  assert(h.orders[5].day == today - 2 && h.orders[5].cents == 123);
+  assert(h.orders[6].day == today - 29 && h.orders[6].cents == 123);
   assert(!parse_history(nullptr, today, "R1", "M1", &h));
   assert(!h.count);
+}
+
+void school_history() {
+  const int32_t end = calendar::day_number(2025, 12, 31);
+  Data data(R"({"orderInfoList":[
+    {"orderTime":"2024/12/31 23:59:59","orderState":"已下发","orderMoney":"5.00"},
+    {"orderTime":"2025/1/1 0:00:00","orderState":"已下发","orderMoney":"3.00"},
+    {"orderTime":"2025/3/2 7:10:11","orderState":"已下发","orderMoney":"4.01"},
+    {"orderTime":"2025/12/31 8:15:00","orderState":"待支付","orderMoney":"9"},
+    {"orderTime":"2025/12/31 8:16:00","orderState":"已退款","orderMoney":"9"},
+    {"orderTime":"2025/12/31 8:17:00","orderState":"退款中","orderMoney":"9"}
+  ]})");
+  History h{};
+  assert(parse_history(data.json, end, "R1", "M1", &h));
+  assert(!h.count && !h.incomplete);
+  assert(parse_history(data.json, end, "R1", "M1", &h, 365));
+  assert(h.count == 2 && !h.incomplete && !h.truncated);
+  assert(h.orders[0].day == calendar::day_number(2025, 3, 2));
+  assert(h.orders[0].minute == 430 && h.orders[0].cents == 401);
+  assert(h.orders[1].day == end - 364 && h.orders[1].cents == 300);
+  assert(!payment_guard::credited_state("已下发"));
+  assert(!payment_guard::credited("A20250101120000001", 300, "A20250101120000001",
+                                  "", "", 300, "已下发"));
+  assert(!parse_history(data.json, end, "R1", "M1", &h, 366));
+  assert(!parse_history(data.json, end, "R1", "M1", &h, 0));
+}
+
+void incomplete_history() {
+  const char *cases[] = {
+    R"({"orderInfoList":[{"orderState":"新状态","orderMoney":5,"orderTime":"2024-03-01"}]})",
+    R"({"orderInfoList":[{"orderState":"已下发","orderMoney":0,"orderTime":"2024-03-01"}]})",
+    R"({"orderInfoList":[{"orderState":"已下发","orderMoney":5,"orderTime":"2024-02-30"}]})",
+    R"({"orderInfoList":[{"orderState":"已下发后退款","orderMoney":5,"orderTime":"2024-03-01"}]})",
+    R"({"orderInfoList":[null]})"
+  };
+  for (const auto *s : cases) {
+    Data data(s);
+    History h{};
+    assert(parse_history(data.json, today, "R1", "M1", &h));
+    assert(h.count == 0 && h.incomplete);
+  }
+}
+
+void placeholder_journals() {
+  Data data(R"({"orderInfoList":[
+    {"orderTime":"2024/3/1 1:10:00","orderState":"已下发","orderMoney":1,"orderTranJnl":"0"},
+    {"orderTime":"2024/3/1 1:11:00","orderState":"已下发","orderMoney":1,"orderTranJnl":0},
+    {"orderTime":"2024/3/1 1:12:00","orderState":"已下发","orderMoney":1,"orderTranJnl":"000"},
+    {"orderTime":"2024/3/1 1:13:00","orderState":"已下发","orderMoney":1,"orderTranJnl":"000"},
+    {"orderTime":"2024/3/1 1:14:00","orderState":"已下发","orderMoney":1,"orderId":"A","orderTranJnl":"J"},
+    {"orderTime":"2024/3/1 1:14:00","orderState":"已下发","orderMoney":1,"orderId":"B","orderTranJnl":"J"},
+    {"orderTime":"2024/3/1 1:14:00","orderState":"已下发","orderMoney":1,"orderId":"B","orderTranJnl":"J"}
+  ]})");
+  History h{};
+  assert(parse_history(data.json, today, "R1", "M1", &h));
+  assert(h.count == 6 && !h.incomplete && !h.truncated);
 }
 
 void bounded_history() {
@@ -113,7 +171,7 @@ void bounded_history() {
   for (int i = 0; i < kMaxOrders + 5; ++i) {
     cJSON *entry = cJSON_CreateObject();
     char timestamp[32];
-    snprintf(timestamp, sizeof(timestamp), "2024-03-01 10:%02d:00", i);
+    snprintf(timestamp, sizeof(timestamp), "2024-03-01 %02d:%02d:00", 10 + i / 60, i % 60);
     cJSON_AddStringToObject(entry, "orderTime", timestamp);
     cJSON_AddNumberToObject(entry, "orderMoney", 1);
     cJSON_AddNumberToObject(entry, "orderId", 100 + i);
@@ -123,7 +181,7 @@ void bounded_history() {
   }
   History h{};
   assert(parse_history(data.json, today, "R1", "M1", &h));
-  assert(h.truncated && h.count == kMaxOrders);
+  assert(h.truncated && !h.incomplete && h.count == 64);
   for (int i = 0; i < kMaxOrders; ++i) {
     assert(h.orders[i].minute == 600 + kMaxOrders + 4 - i);
   }
@@ -146,7 +204,10 @@ int main() {
   daily_rows();
   scoped_rows();
   charges();
+  school_history();
+  incomplete_history();
+  placeholder_journals();
   bounded_history();
   overlapping_ids();
-  puts("PASS usage fixture dates, gaps, duplicate protection, scope, credit states and order cap");
+  puts("PASS usage dates, scope, 365-day history, dispatched vs credited, incomplete rows, duplicates and 64-order cap");
 }

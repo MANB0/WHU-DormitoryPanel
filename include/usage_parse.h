@@ -139,30 +139,51 @@ struct SortKey {
 inline const cJSON *identifier(const cJSON *item) {
   if (cJSON_IsNumber(item)) {
     const double n = item->valuedouble;
-    return n >= 0 && n <= 9007199254740991.0 && n == floor(n) ? item : nullptr;
+    return n > 0 && n <= 9007199254740991.0 && n == floor(n) ? item : nullptr;
   }
   const char *s = text(item);
   if (!s) return nullptr;
-  while (*s && static_cast<unsigned char>(*s) <= 32) ++s;
-  return *s ? item : nullptr;
+  // A blank or all-zero journal is a placeholder shared by unrelated orders.
+  for (; *s; ++s)
+    if (*s != '0' && static_cast<unsigned char>(*s) > 32) return item;
+  return nullptr;
+}
+inline bool same_identifier(const cJSON *a, const cJSON *b) {
+  if (!a || !b) return false;
+  return text(a) ? same_id(b, text(a)) :
+         text(b) ? same_id(a, text(b)) : a->valuedouble == b->valuedouble;
 }
 inline bool duplicate(const Order &a, const SortKey &ka,
                       const Order &b, const SortKey &kb) {
+  // Explicit, distinct order IDs take precedence over a reused journal.
+  if (ka.ids[0] && kb.ids[0]) return same_identifier(ka.ids[0], kb.ids[0]);
+  if (a.day != b.day || a.cents != b.cents) return false;
   bool has_id = false;
   for (const cJSON *i : ka.ids) {
     if (!i) continue;
     has_id = true;
     for (const cJSON *j : kb.ids) {
-      if (!j) continue;
-      if (text(i) ? same_id(j, text(i)) :
-          text(j) ? same_id(i, text(j)) : i->valuedouble == j->valuedouble) {
-        return true;
-      }
+      if (same_identifier(i, j)) return true;
     }
   }
   // Without an identifier only coalesce indistinguishable anonymous rows.
-  return !has_id && !kb.ids[0] && !kb.ids[1] && a.day == b.day &&
-         a.minute == b.minute && ka.second == kb.second && a.cents == b.cents;
+  return !has_id && !kb.ids[0] && !kb.ids[1] && a.minute != 0xffff &&
+         a.minute == b.minute && ka.second == kb.second;
+}
+
+// A dispatched top-up belongs in history. It cannot by itself confirm that
+// a pending payment was credited. Keep payment_guard::credited() unchanged.
+enum class HistoryState { kDisplay, kIgnore, kUnknown };
+inline HistoryState history_state(const char *state) {
+  if (!state) return HistoryState::kUnknown;
+  if (!strcmp(state, "已下发") || payment_guard::credited_state(state))
+    return HistoryState::kDisplay;
+  static const char *const ignored[] = {
+      "待支付", "未支付", "已取消", "已关闭", "已过期", "支付失败", "充值失败",
+      "失败", "未到账", "退款", "退款中", "已退款", "充值成功后退款"};
+  for (const auto *s : ignored)
+    if (!strcmp(state, s)) return HistoryState::kIgnore;
+  return HistoryState::kUnknown;
 }
 inline bool newer(const Order &a, const SortKey &ka,
                   const Order &b, const SortKey &kb) {
@@ -230,15 +251,30 @@ inline bool parse_history(cJSON *data, int32_t today, const char *room,
   detail::SortKey keys[kMaxOrders]{};
   const cJSON *row = nullptr;
   cJSON_ArrayForEach(row, rows) {
-    if (!cJSON_IsObject(row) || !detail::in_scope(row, room, meter) ||
-        !payment_guard::credited_state(detail::text(detail::field(row, "orderState")))) continue;
+    if (!cJSON_IsObject(row) || !detail::in_scope(row, room, meter)) {
+      out->incomplete = true;
+      continue;
+    }
+    const auto state = detail::history_state(detail::text(detail::field(row, "orderState")));
+    if (state == detail::HistoryState::kIgnore) continue;
+    if (state == detail::HistoryState::kUnknown) {
+      out->incomplete = true;
+      continue;
+    }
     Order entry{};
     detail::SortKey key{};
     entry.day = detail::parse_day(detail::text(detail::field(row, "orderTime")),
                                   &entry.minute, &key.second);
+    if (entry.day < 0) {
+      out->incomplete = true;
+      continue;
+    }
     if (entry.day > today || entry.day <= today - window) continue;
     entry.cents = detail::hundredths(detail::field(row, "orderMoney"));
-    if (entry.cents <= 0 || !payment_guard::valid_amount(entry.cents)) continue;
+    if (entry.cents <= 0 || !payment_guard::valid_amount(entry.cents)) {
+      out->incomplete = true;
+      continue;
+    }
     // An order flag can be shared by otherwise unrelated payments.
     key.ids[0] = detail::identifier(detail::field(row, "orderId"));
     key.ids[1] = detail::identifier(detail::field(row, "orderTranJnl"));

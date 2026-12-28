@@ -124,12 +124,7 @@ void accept(const UsageResult &r) {
   if (!r.success) return;
   if (r.history) {
     // Do not put transaction details, order numbers or payment identities in NVS.
-    // Keep an already checked continuation across same-day automatic reads.
-    const auto prior = state.orders.prior;
     state.orders = r.orders;
-    if (!state.orders.count && !state.orders.prior.as_of &&
-        prior.as_of == state.orders.end_day && !state.received_credit)
-      state.orders.prior = prior;
     state.history_at = millis();
     state.history_stale = false;
     state.received_credit = false;
@@ -198,68 +193,64 @@ int remaining_days() {
   return usage::estimated_days(state.daily.data, state.yuan);
 }
 
-// The card is one hit target. Numeric values and their units are drawn on
-// the same baseline without maintaining a second set of label objects.
-void summary_metric(Canvas &c, int center, const char *title, const char *value,
-                    const char *unit, uint32_t ink) {
-  c.center(center - 72, 261, 144, title, kThemeTextMuted);
-  const bool missing = value[0] == '-';
-  const auto *font = strlen(value) <= 7 ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
-  const int width = lv_txt_get_width(value, strlen(value), font, 0, LV_TEXT_FLAG_NONE);
-  const int left = center - (width + (missing ? 0 : 21)) / 2;
-  c.text(left, 287, width + 2, value, missing ? kThemeTextSubtle : ink, font);
-  if (!missing) c.text(left + width + 5, 289, 18, unit, ink);
+// The balance card and the details view use the same freshness rules.
+void draw_remaining(lv_event_t *event) {
+  Canvas c{lv_event_get_draw_ctx(event)};
+  const int days = remaining_days();
+  char text[32];
+  if (days < 0) strlcpy(text, "预计 -- 天", sizeof(text));
+  else if (days > 999) strlcpy(text, "> 999 天", sizeof(text));
+  else snprintf(text, sizeof(text), "约 %d 天", days);
+  c.text(134, 104, 85, text, days < 0 ? kThemeTextSubtle : kThemeInfo,
+         &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
+}
+
+void summary_value(Canvas &c, int center, int y, int64_t value, const char *unit) {
+  char text[32];
+  quantity(text, sizeof(text), value);
+  const lv_font_t *font = strlen(text) < 8 ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
+  const int width = lv_txt_get_width(text, strlen(text), font, 0, LV_TEXT_FLAG_NONE);
+  const int left = center - (width + (value < 0 ? 0 : 21)) / 2;
+  c.text(left, y, width + 2, text, value < 0 ? kThemeTextSubtle : kThemeText, font);
+  if (value >= 0) c.text(left + width + 5, y + 2, 18, unit, kThemeTextMuted);
 }
 
 void draw_summary(lv_event_t *event) {
   Canvas c{lv_event_get_draw_ctx(event)};
-  c.box(32, 234, 4, 8, kCyan, 1);
-  c.box(39, 230, 4, 12, kCyan, 1);
-  c.box(46, 226, 4, 16, kCyan, 1);
-  c.text(58, 225, 72, "用电统计", kCyan);
-  c.center(429, 226, 26, LV_SYMBOL_RIGHT, kCyan, &lv_font_montserrat_16);
-  c.box(32, 253, 416, 1, 0x2A4B60);
-  c.box(159, 267, 1, 40, 0x2A4B60);
+  lv_area_t a;
+  lv_obj_get_coords(lv_event_get_target(event), &a);
+  const int y = a.y1;
+  const auto month = usage::month_stats(state.daily.data, state.today);
+  for (int x : {161, 305}) c.box(x, y + 15, 1, 78, kRule);
+  c.center(17, y + 10, 144, "本月日均", kThemeTextMuted);
+  c.center(162, y + 10, 143, "本月累计", kThemeTextMuted);
+  c.center(307, y + 10, 154, "上次缴费", kThemeTextMuted);
+  c.center(434, y + 11, 28, LV_SYMBOL_RIGHT, kThemeInfo, &lv_font_montserrat_16);
+  summary_value(c, 89, y + 38, month.avg_kwh, "度");
+  summary_value(c, 89, y + 71, month.avg_fee, "元");
+  summary_value(c, 233, y + 38, month.kwh, "度");
+  summary_value(c, 233, y + 71, month.fee, "元");
 
-  usage::ChargeAverages avg{-1, -1};
-  char buf[64];
-  const auto &prior = state.orders.prior;
-  const auto &latest = state.orders.count ? state.orders.orders[0] : prior.last;
-  const bool known = history_current() &&
-      (state.orders.count || (prior.as_of == state.today && latest.cents > 0));
-  if (known) {
-    char date[6], clock[8]{}, amount[24];
-    short_date(latest.day, date);
-    if (latest.minute < 1440)
-      snprintf(clock, sizeof(clock), " %02d:%02d", latest.minute / 60, latest.minute % 60);
-    quantity(amount, sizeof(amount), latest.cents, " 元");
-    snprintf(buf, sizeof(buf), "上次充值  %s%s    %s", date, clock, amount);
-    c.text(126, 225, 295, buf, kThemeTextMuted, &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
-    avg = usage::since_charge_averages(state.daily.data, latest, state.today, &prior);
+  const auto &log = state.orders;
+  if (log.count && !state.received_credit) {
+    const auto &order = log.orders[0];
+    char date[6], when[28];
+    short_date(order.day, date);
+    if (order.minute < 1440)
+      snprintf(when, sizeof(when), "%s %02d:%02d", date, order.minute / 60, order.minute % 60);
+    else strlcpy(when, date, sizeof(when));
+    c.center(308, y + 41, 152, when, history_current() ? kThemeText : kThemeTextSubtle,
+             &lv_font_montserrat_16);
+    summary_value(c, 384, y + 71, order.cents, "元");
   } else {
-    const bool failed = state.error[1] != ElectricityError::kNone;
-    const char *msg = electricity_room.room_id.isEmpty() ? "请先设置房间" :
-        history_current() ? (prior.as_of == state.today ? "近 120 天无到账记录" :
-                                                           "近 30 天无到账记录") :
-        !state.online ? "离线" :
-        (pending && !discard) ? "更新中" :
-        failed ? "充值记录更新失败" : "等待更新";
-    c.text(131, 225, 290, msg, kThemeTextMuted, &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
+    const char *message = electricity_room.room_id.isEmpty() ? "请先设置房间" :
+        !state.online ? "离线" : pending && !discard ? "更新中" :
+        state.error[1] == ElectricityError::kAuthentication ? "请先刷新余额" :
+        state.error[1] != ElectricityError::kNone ? "查询失败" :
+        history_current() ? (log.incomplete ? "记录待核对" : "近一年无记录") :
+        "等待更新";
+    c.center(308, y + 53, 152, message, kThemeTextSubtle);
   }
-  int days = remaining_days();
-  if (days < 0) strlcpy(buf, "--", sizeof(buf));
-  else snprintf(buf, sizeof(buf), "%d", days);
-  summary_metric(c, 88, "预计可用", buf, "天", kCyan);
-  if (known && latest.day >= state.today - 1) {
-    c.center(162, 262, 298, "充值后日均用量和电费", kThemeTextMuted);
-    c.center(162, 288, 298, "暂无完整日数据", kThemeTextSubtle);
-    return;
-  }
-  c.box(314, 267, 1, 40, 0x2A4B60);
-  quantity(buf, sizeof(buf), avg.centi_kwh);
-  summary_metric(c, 237, "充值后日均用量", buf, "度", kThemeText);
-  quantity(buf, sizeof(buf), avg.cents);
-  summary_metric(c, 388, "充值后日均电费", buf, "元", kThemeText);
 }
 
 void draw_plot(Canvas &c) {
@@ -351,13 +342,15 @@ void draw_history(Canvas &c) {
   char buf[64];
   int64_t total = 0;
   for (int i = 0; i < log.count; ++i) total += log.orders[i].cents;
-  snprintf(buf, sizeof(buf), log.truncated ? "最近 %u 笔已到账" : "近 30 天已到账  ·  %u 笔",
+  snprintf(buf, sizeof(buf), log.truncated ? "最近 %u 笔缴费" : "近 365 天缴费  ·  %u 笔",
            unsigned(log.count));
   c.text(34, 86, 223, buf, kThemeTextMuted);
   quantity(buf, sizeof(buf), total, " 元");
   c.text(257, 86, 187, buf, kCyan, &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
   c.box(33, 122, 414, 1, kRule);
-  if (log.count == 0) c.center(32, 240, 416, "暂无已到账记录", kThemeTextMuted);
+  if (log.count == 0)
+    c.center(32, 240, 416, log.incomplete ? "记录格式未识别，请核对" :
+             "近 365 天暂无缴费记录", kThemeTextMuted);
   for (int row = 0; row < kRows; ++row) {
     const int i = state.page * kRows + row;
     if (i >= log.count) break;
@@ -375,10 +368,9 @@ void draw_history(Canvas &c) {
     c.text(257, y - 2, 186, buf, kThemeText, &ui_font_cn_16, LV_TEXT_ALIGN_RIGHT);
     if (row < kRows - 1 && i + 1 < log.count) c.box(58, y + 35, 385, 1, kRule);
   }
-  char date[6];
-  short_date(log.end_day, date);
   const int pages = log.count ? (log.count + kRows - 1) / kRows : 1;
-  snprintf(buf, sizeof(buf), "截至 %s    ·    %d / %d", date, state.page + 1, pages);
+  snprintf(buf, sizeof(buf), log.incomplete ? "部分记录未显示    ·    %d / %d" :
+           "第 %d / %d 页", state.page + 1, pages);
   c.center(94, 425, 292, buf, kThemeTextMuted);
 }
 
@@ -396,7 +388,7 @@ const char *notice() {
 
 void draw(lv_event_t *event) {
   Canvas c{lv_event_get_draw_ctx(event)};
-  c.text(104, 23, 84, state.history ? "充值记录" : "用电统计");
+  c.text(104, 23, 84, state.history ? "缴费记录" : "用电统计");
   const bool busy = state.wanted || (pending && pending_history == state.history && !discard);
   c.center(180, 23, 88, notice(), busy && state.online ? kThemeInfo : kThemeWarning);
   c.box(16, 68, 448, state.history ? 331 : 273, kThemeSurface, 15);
@@ -429,7 +421,7 @@ void enable_arrows(bool daily) {
 void refresh_controls() {
   if (!screen || !state.dirty) return;
   state.dirty = false;
-  const char *title = state.history ? "用电统计" : "充值记录";
+  const char *title = state.history ? "用电统计" : "缴费记录";
   if (strcmp(lv_label_get_text(lv_obj_get_child(toggle, 0)), title))
     set_button_text(toggle, title);
   const bool ready = has_data();
@@ -518,7 +510,7 @@ void create() {
   lv_obj_add_event_cb(screen, pressed, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(screen, pressed, LV_EVENT_PRESSING, nullptr);
   back = button("返回", 16, 12, 74);
-  toggle = button("充值记录", 360, 12, 104);
+  toggle = button("缴费记录", 360, 12, 104);
   update = button("更新", 274, 12, 78);
   week = button("近 7 天", 272, 85, 82);
   month = button("近 30 天", 359, 85, 91);
@@ -535,7 +527,7 @@ void create() {
 
 void open(lv_event_t *) {
   if (payment_dialog != PaymentDialog::kNone || payment_keyboard_is_visible() ||
-      local_payment_stage != LocalPaymentStage::kNone) return;
+      local_payment_stage == LocalPaymentStage::kRequesting) return;
   if (electricity_room.room_id.isEmpty()) {
     load_screen(electricity_room_screen);
     begin_room_edit(false);
@@ -560,13 +552,12 @@ bool can_read(uint32_t now) {
       !electricity_is_location_querying() && !payment_recovery_pending &&
       !payment_cancel_pending && !payment_check_pending &&
       payment_dialog == PaymentDialog::kNone && !payment_keyboard_is_visible() &&
-      local_payment_stage == LocalPaymentStage::kNone;
+      !payment_order_is_active();
 }
 
-void start_read(bool history, bool manual = false) {
+void start_read(bool history) {
   state.dirty = true;
-  const bool lookback = history && (manual || state.orders.prior.as_of != state.today);
-  state.error[history] = electricity_start_usage(history, lookback);
+  state.error[history] = electricity_start_usage(history);
   if (state.error[history] == ElectricityError::kNone) {
     pending = true;
     pending_history = history;
@@ -593,6 +584,7 @@ void poll_summary(uint32_t now) {
   if (state.dirty) {
     state.dirty = false;
     lv_obj_invalidate(usage_button);
+    lv_obj_invalidate(lv_obj_get_parent(electricity_balance_value));
   }
 }
 
@@ -654,7 +646,7 @@ void poll() {
   }
   if (state.wanted && !cooling_down() && can_read(now)) {
     state.wanted = false;
-    start_read(state.history, true);
+    start_read(state.history);
   }
   refresh_controls();
 }
