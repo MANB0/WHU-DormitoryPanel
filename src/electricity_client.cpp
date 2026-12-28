@@ -1748,8 +1748,12 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
                       &style, error)) {
     return false;
   }
-  const bool room_ok = matching_field(data, "RoomID", session->room_id) &&
-      matching_field(data, "roomId", session->room_id);
+  const auto in_scope = [&](const cJSON *object) {
+    return usage::in_scope(object, session->room_id.c_str(), meter_id.c_str());
+  };
+  const auto *room_info = cJSON_GetObjectItemCaseSensitive(data, "roomInfo");
+  const bool room_ok = in_scope(data) &&
+      (!cJSON_IsObject(room_info) || in_scope(room_info));
   session->meter_id = meter_id;
   cJSON_Delete(root);
   if (!room_ok || !electricity_read::option_fits(meter_id.c_str(), 64) ||
@@ -1770,8 +1774,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     return false;
   }
   session->balance_before_yuan = read_number(data, "remainPower");
-  const bool meter_ok = matching_field(data, "meterId", meter_id) &&
-                        matching_field(data, "MeterID", meter_id);
+  const bool meter_ok = in_scope(data);
   String last_read_time = json_text(data, "LastQueryDate");
   if (last_read_time.isEmpty()) last_read_time = json_text(data, "readTime");
   cJSON_Delete(root);
@@ -1832,14 +1835,17 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     return false;
   }
   data = cJSON_GetObjectItemCaseSensitive(root, "Data");
-  const bool unfinished = read_number(data, "Code") == 428;
+  const bool unfinished = read_number(root, "Code") == 428 ||
+      read_number(data, "Code") == 428 || read_number(data, "Result") == 428;
+  const bool same_target = in_scope(data);
   const String message = json_text(data, "Msg");
   const bool accepted = payment_guard::can_continue(
       read_number(root, "Code"), read_number(data, "Result"), unfinished,
       message.c_str());
   cJSON_Delete(root);
-  if (!accepted) {
+  if (!accepted || !same_target) {
     if (unfinished) *issue = PaymentIssue::kUnfinished;
+    else if (!same_target) *issue = PaymentIssue::kGateway;
     *error = unfinished ? "unfinished school order" : "school order not confirmed";
     return false;
   }
@@ -1859,16 +1865,30 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
                               "&signature=" + url_encode(gateway_signature);
   payment_guard::OrderFields fields;
   cJSON *gateway = cJSON_ParseWithOpts(gateway_json.c_str(), nullptr, true);
-  const bool valid_gateway = cJSON_IsObject(gateway);
+  const bool valid_gateway = in_scope(gateway);
   cJSON_Delete(gateway);
-  if (!valid_gateway || gateway_url.isEmpty() || gateway_signature.isEmpty() ||
-      !fields.scan(gateway_json.c_str()) ||
-      !fields.matches(nullptr, request.amount_cents, true)) {
-    *error = "missing or inconsistent gateway order";
+  // A signed cashier handoff may have neither channelOrderNo nor orderAmount.
+  // Accumulate evidence only within this request and its private cookie jar.
+  // A conflicting field invalidates the entire session, including recovery.
+  auto observe = [&](const String &page) {
+    if (!fields.scan(page.c_str()) ||
+        !fields.matches(nullptr, request.amount_cents, false)) {
+      session->order_id.clear();
+      *issue = PaymentIssue::kGateway;
+      *error = "inconsistent gateway order or amount";
+      return false;
+    }
+    if (fields.matches(nullptr, request.amount_cents, true)) {
+      session->order_id = fields.id;
+      if (session->order_id != fields.id) return false;
+    }
+    return true;
+  };
+  if (!valid_gateway || gateway_url.isEmpty() || gateway_signature.isEmpty()) {
+    *error = "invalid gateway handoff";
     return false;
   }
-  session->order_id = fields.id;
-  if (session->order_id != fields.id || request.generation != payment_generation)
+  if (!observe(gateway_json) || request.generation != payment_generation)
     return false;
   *issue = PaymentIssue::kQr;
   if (!http_request(gateway_url, "POST", gateway_body,
@@ -1894,34 +1914,38 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
                     &current_url, error, &session->cookies)) {
     return false;
   }
-  if (!payment_details_match(*session, payload, error)) {
-    *issue = PaymentIssue::kGateway;
-    return false;
-  }
-  if (request.method == ElectricityPaymentMethod::kAlipay &&
-      use_alipay_result(payload, current_url, session)) {
-    if (session->channel_query_url.isEmpty()) {
-      *error = "Alipay QR page has no status endpoint";
+  // A channel page may carry a QR directly or submit a form first. Apply
+  // identical checks to the initial page and every subsequent response.
+  for (unsigned hop = 0; hop <= 3; ++hop) {
+    if (request.generation != payment_generation || !observe(payload))
       return false;
+    const bool wechat = request.method == ElectricityPaymentMethod::kWechat;
+    const bool has_qr = wechat
+        ? extract_qr_text(payload, current_url, &session->qr_text)
+        : use_alipay_result(payload, current_url, session);
+    if (has_qr) {
+      // Never publish a payment link based on the requested amount alone.
+      if (!payment_guard::current(request.generation, payment_generation,
+                                  session->room_id.c_str(), selected_room_id) ||
+          session->order_id.isEmpty() ||
+          !fields.matches(session->order_id.c_str(), request.amount_cents, true)) {
+        *issue = PaymentIssue::kGateway;
+        *error = "unverified order or amount at QR page";
+        return false;
+      }
+      if (wechat) {
+        session->channel_query_url = absolute_url(current_url, "inn/doQuery");
+        session->channel_referer = current_url;
+      }
+      if (session->channel_query_url.isEmpty()) {
+        *error = "QR page has no status endpoint";
+        return false;
+      }
+      return true;
     }
-    return true;
-  }
-  if (request.method == ElectricityPaymentMethod::kWechat &&
-      extract_qr_text(payload, current_url, &session->qr_text)) {
-    // The gateway page itself uses this relative endpoint. Deriving it from
-    // the final payment-page URL preserves the exact scheme, host and path of
-    // the session which created the QR code.
-    session->channel_query_url = absolute_url(current_url, "inn/doQuery");
-    session->channel_referer = current_url;
-    return true;
-  }
-
-  // Both channels first return an auto-submit form. We must replay that form
-  // before the real payment page (and its QR text) exists.
-  String next_form = find_form(payload);
-  uint8_t form_hops = 0;
-  while (!next_form.isEmpty() && form_hops < 3) {
-    if (request.generation != payment_generation) return false;
+    if (hop == 3) break;
+    const String next_form = find_form(payload);
+    if (next_form.isEmpty()) break;
     const String opening_tag =
         next_form.substring(0, next_form.indexOf('>') + 1);
     String next_action = html_attribute(opening_tag, "action");
@@ -1929,7 +1953,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
     next_action = absolute_url(current_url, next_action);
     const String next_body = build_form_body(next_form);
     const String previous_url = current_url;
-    const bool alipay_openapi =
+    const bool alipay_openapi = !wechat &&
         next_action.indexOf("openapi.alipay.com/gateway.do") >= 0;
     const bool request_ok =
         alipay_openapi
@@ -1941,29 +1965,7 @@ bool request_payment_qr(const PaymentRequest &request, PaymentSession *session,
                            "application/x-www-form-urlencoded", "", &payload,
                            &current_url, error, &session->cookies, true, true,
                            previous_url);
-    if (!request_ok) {
-      return false;
-    }
-    if (!payment_details_match(*session, payload, error)) {
-      *issue = PaymentIssue::kGateway;
-      return false;
-    }
-    if (request.method == ElectricityPaymentMethod::kAlipay &&
-        use_alipay_result(payload, current_url, session)) {
-      if (session->channel_query_url.isEmpty()) {
-        *error = "Alipay QR page has no status endpoint";
-        return false;
-      }
-      return true;
-    }
-    if (request.method == ElectricityPaymentMethod::kWechat &&
-        extract_qr_text(payload, current_url, &session->qr_text)) {
-      session->channel_query_url = absolute_url(current_url, "inn/doQuery");
-      session->channel_referer = current_url;
-      return true;
-    }
-    next_form = find_form(payload);
-    ++form_hops;
+    if (!request_ok) return false;
   }
   *error = request.method == ElectricityPaymentMethod::kWechat
                ? "WeChat gateway returned no QR text"

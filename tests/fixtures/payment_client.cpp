@@ -11,6 +11,7 @@
 #include "cJSON.h"
 #include "payment_guard.h"
 #include "electricity_read_policy.h"
+#include "usage_parse.h"
 using std::min;
 using Method = ElectricityPaymentMethod;
 using State = ElectricityPaymentState;
@@ -87,11 +88,31 @@ using CookieJar = std::vector<int>;
 constexpr char kAccountId[] = "test", kPasswordMd5[] = "dummy";
 constexpr char kApiBase[] = "http://test.invalid";
 enum class Scenario {
-  kPay, kConflict, kTimeout, kMismatch, kBadEndpoint, kCancel,
+  kPay, kConflict, kRootConflict, kResultConflict, kOtherOrderRoom,
+  kTimeout, kBadEndpoint, kCancel,
   kClock, kLogin, kLimited, kHttpLimited, kNetwork, kNoStyle, kOtherRoom, kOtherMeter,
-  kNoBalance, kNoReadTime, kNoSignature,
+  kOtherRoomInfo, kNoBalance, kNoReadTime, kNoSignature,
 };
 Scenario scenario;
+// The signed object, channel response and next form response can contribute
+// different fields. A null final page means the channel already contains a QR.
+struct Checkout {
+  const char *signed_json;
+  const char *channel;
+  const char *final_page;
+};
+const char kBoth[] = R"({"channelOrderNo":"A20260101010101001","orderAmount":"12.30"})";
+const char kOrder[] = R"({"out_trade_no":"A20260101010101001"})";
+const char kAmount[] = R"({"total_amount":12.30})";
+const char kOtherOrder[] = R"({"channelOrderNo":"A20260101010101002"})";
+const char kOtherAmount[] = R"({"orderAmount":"10.00"})";
+const char kWechatQr[] = "weixin://wxpay/mock";
+const char kAlipayQr[] = "https://qr.alipay.com/mock";
+const char kForm[] = R"(<form action="mock-cashier"></form>)";
+const Checkout direct{kBoth, "", nullptr};
+Checkout checkout = direct;
+String channel_qr;
+unsigned form_posts = 0;
 String md5_hex(const String &plain) {
   assert(plain.indexOf("&Style=-1&LastReadTime=test&") >= 0);
   return scenario == Scenario::kNoSignature ? "" : std::string(32, '0');
@@ -111,6 +132,8 @@ bool get_room_meter(String room, String, cJSON **root, cJSON **data,
   assert(locked && room == "R1");
   *root = *data = cJSON_Parse(scenario == Scenario::kOtherRoom ?
       R"({"RoomID":"R2"})" : R"({"RoomID":"R1"})");
+  if (scenario == Scenario::kOtherRoomInfo)
+    cJSON_AddItemToObject(*data, "roomInfo", cJSON_Parse(R"({"roomID":"R2"})"));
   *meter = "M1";
   if (style) *style = scenario == Scenario::kNoStyle ? "" : "-1";
   return true;
@@ -137,12 +160,19 @@ bool api_get(String path, String query, String, cJSON **root, cJSON **data, Stri
 }
 struct PaymentSession;
 bool use_alipay_result(const String &, const String &, PaymentSession *);
-bool extract_qr_text(String s, String, String *out) { *out = s; return !s.empty(); }
+bool extract_qr_text(String s, String, String *out) {
+  if (!s.endsWith(kWechatQr)) return false;
+  *out = kWechatQr;
+  return true;
+}
 String cookie_header_for_url(CookieJar &, String, size_t *) { return ""; }
 String absolute_url(String, String next) { return next; }
-String find_form(String) { return ""; }
-String html_attribute(String, String) { return ""; }
-String build_form_body(String) { return ""; }
+String find_form(String s) { return s.endsWith(kForm) ? kForm : ""; }
+String html_attribute(String tag, String name) {
+  assert(tag == R"(<form action="mock-cashier">)" && name == "action");
+  return "mock-cashier";
+}
+String build_form_body(String form) { assert(form == kForm); return "step=2"; }
 void debug_payment_page(const char *, String, String) {}
 template<class... T> bool http_request_manual_redirects(T...) { abort(); }
 bool payment_status_origin(const String &url, const String &referer) {
@@ -163,8 +193,22 @@ bool http_request(String url, String method, String body, String, String token,
       *payload = R"({"Code":0,"Data":{"Code":"428","Result":0,"Msg":"pending"}})";
       return true;
     }
-    *payload = R"({"Code":0,"Data":{"Result":0,"Msg":"x|mock|{\"channelOrderNo\":\"A20260101010101001\",\"orderAmount\":\"12.30\"}|fake"}})";
-    if (scenario == Scenario::kMismatch) payload->replace(payload->find("12.30"), 5, "10.00");
+    if (scenario == Scenario::kRootConflict) {
+      *payload = R"({"Code":428})";
+      return true;
+    }
+    if (scenario == Scenario::kResultConflict) {
+      *payload = R"({"Code":0,"Data":{"Result":"428","Msg":"pending"}})";
+      return true;
+    }
+    String message = String("x|mock|") + checkout.signed_json + "|fake";
+    cJSON *msg = cJSON_CreateString(message.c_str());
+    char *quoted = cJSON_PrintUnformatted(msg);
+    *payload = R"({"Code":0,"Data":{"Result":0,)";
+    if (scenario == Scenario::kOtherOrderRoom) *payload += R"("RoomId":"R2",)";
+    *payload += String(R"("Msg":)") + quoted + "}}";
+    cJSON_free(quoted);
+    cJSON_Delete(msg);
   } else if (ajax) {
     assert(!locked && status);
     *status = 200;
@@ -172,12 +216,21 @@ bool http_request(String url, String method, String body, String, String token,
         R"({"json":"{\"resp_code\":\"00\",\"transStatus\":\"00\"}"})" :
         R"({"tradeStatus":"TRADE_SUCCESS"})";
   } else if (url == "mock") {
-    assert(locked);
+    assert(locked && method == "POST");
+    assert(scenario == Scenario::kPay || scenario == Scenario::kBadEndpoint);
+    assert(body == String("json=") + checkout.signed_json + "&signature=fake");
+    payload->clear();
     *final_url = "https://pay.whu.edu.cn/test";
+  } else if (url == "mock-cashier") {
+    assert(locked && method == "POST" && body == "step=2" && checkout.final_page);
+    ++form_posts;
+    *payload = String(checkout.final_page) + "\n" + channel_qr;
+    *final_url = "mock-cashier";
   } else {
-    assert(locked && url.endsWith("payGateway_web"));
-    *payload = body.indexOf("WxPay") >= 0 ? "weixin://wxpay/mock" :
-                                           "https://qr.alipay.com/mock";
+    assert(locked && method == "POST" && url.endsWith("payGateway_web"));
+    channel_qr = body.indexOf("WxPay") >= 0 ? kWechatQr : kAlipayQr;
+    *payload = String(checkout.channel) + "\n";
+    *payload += checkout.final_page ? kForm : channel_qr.c_str();
     *final_url = "mock-channel";
   }
   return true;
@@ -187,7 +240,8 @@ time_t clock_fixture(void *) { return 1780000000; }
 #include "payment.inc"
 #undef time
 bool use_alipay_result(const String &payload, const String &, PaymentSession *session) {
-  session->qr_text = payload;
+  if (!payload.endsWith(kAlipayQr)) return false;
+  session->qr_text = kAlipayQr;
   session->channel_referer = "mock-cashier";
   session->channel_query_url = "mock-alipay";
   return true;
@@ -214,40 +268,77 @@ int main() {
     preflight(Scenario::kNetwork, PaymentIssue::kNetwork);
     preflight(Scenario::kNoStyle, PaymentIssue::kStyle);
     preflight(Scenario::kOtherRoom, PaymentIssue::kMeter);
+    preflight(Scenario::kOtherRoomInfo, PaymentIssue::kMeter);
     preflight(Scenario::kOtherMeter, PaymentIssue::kMeter);
     preflight(Scenario::kNoBalance, PaymentIssue::kBalance);
     preflight(Scenario::kNoReadTime, PaymentIssue::kReadTime);
     preflight(Scenario::kNoSignature, PaymentIssue::kParameters);
-    scenario = Scenario::kPay;
-    seen.clear();
-    assert(electricity_start_payment(method, 1230));
-    assert(!electricity_take_payment_status(&status));
-    assert(!electricity_can_change_room());
-    assert(electricity_take_payment_result(&result) && result.success);
-    assert(result.issue == PaymentIssue::kNone && posts == before + 1);
-    assert(!result.order_uncertain && strcmp(result.order_id, id) == 0);
-    assert(electricity_take_payment_status(&status) && status.channel_confirmed);
-    assert(status.state == State::kCredited && result.generation == status.generation);
-    assert(seen == std::vector<State>({State::kWaitingForPayment,
-                                       State::kChannelPaid, State::kCredited}));
-    assert(!electricity_start_payment(method, 1230));
-    tick += 60000;
+    auto attempt = [&](Scenario s, Checkout pages, PaymentIssue expected) {
+      scenario = s;
+      checkout = pages;
+      seen.clear();
+      const unsigned orders = posts, previous_reads = reads, forms = form_posts;
+      assert(electricity_start_payment(method, 1230));
+      assert(!electricity_take_payment_status(&status));
+      assert(!electricity_can_change_room());
+      assert(electricity_take_payment_result(&result) && result.issue == expected);
+      assert(result.method == method && result.amount_cents == 1230);
+      if (expected == PaymentIssue::kNone) {
+        assert(result.success && !result.order_uncertain && !strcmp(result.order_id, id));
+        assert(!strcmp(result.qr_text, method == Method::kWechat ? kWechatQr : kAlipayQr));
+        assert(form_posts == forms + (pages.final_page ? 1 : 0));
+        assert(electricity_take_payment_status(&status) && status.channel_confirmed);
+        assert(status.state == State::kCredited && result.generation == status.generation);
+        assert(seen == std::vector<State>({State::kWaitingForPayment,
+                                          State::kChannelPaid, State::kCredited}));
+        assert(reads == previous_reads + 1);
+      } else {
+        assert(!result.success && result.order_uncertain && !result.qr_text[0]);
+        if (expected == PaymentIssue::kGateway) assert(!result.order_id[0]);
+        assert(seen.empty() && reads == previous_reads);
+      }
+      assert(!electricity_start_payment(method, 1230));
+      assert(posts == orders + 1);
+      tick += 60000;
+    };
+    auto accepted = [&](Checkout pages) { attempt(Scenario::kPay, pages, PaymentIssue::kNone); };
+    auto rejected = [&](Checkout pages) { attempt(Scenario::kPay, pages, PaymentIssue::kGateway); };
+    accepted(direct);
+    accepted({"{}", kBoth, nullptr});
+    // The school reference is not the channel's order ID. The next page
+    // carries both verified fields in the form, and only the last has a QR.
+    const char handoff[] = R"({"orderno":"school-reference","feename":"test"})";
+    accepted({handoff, kBoth, ""});
+    rejected({handoff, kAmount, ""});
+    accepted({"{}", kOrder, "var payAmt = '12.30';"});
+    accepted({"{}", kAmount, kOrder});
+    accepted({kOrder, "", kAmount});
+    accepted({kAmount, kOrder, nullptr});
+    accepted({R"({"roomId":"R1","MeterID":"M1"})", kBoth, kOrder});
+
+    // A syntactically valid QR cannot supply missing evidence, and a later
+    // contradictory page must invalidate even a previously complete order.
+    rejected({"{}", "", nullptr});
+    rejected({"{}", kOrder, nullptr});
+    rejected({"{}", "", kAmount});
+    rejected({kOrder, "", ""});
+    rejected({kOtherAmount, kOrder, nullptr});
+    rejected({kBoth, kOtherOrder, nullptr});
+    rejected({kBoth, "", kOtherAmount});
+    rejected({"{}", kBoth, kOtherOrder});
+    rejected({"{}", kBoth, kOtherAmount});
+    rejected({R"({"RoomID":"R2"})", kBoth, nullptr});
+    rejected({R"({"meterId":"M2"})", kBoth, nullptr});
+    rejected({R"({"roomId":"R1","roomID":"R2"})", kBoth, nullptr});
+    rejected({R"({"MeterID":"M1","MeterID":"M2"})", kBoth, nullptr});
+    attempt(Scenario::kConflict, direct, PaymentIssue::kUnfinished);
+    attempt(Scenario::kRootConflict, direct, PaymentIssue::kUnfinished);
+    attempt(Scenario::kResultConflict, direct, PaymentIssue::kUnfinished);
+    attempt(Scenario::kOtherOrderRoom, direct, PaymentIssue::kGateway);
+    attempt(Scenario::kTimeout, direct, PaymentIssue::kSubmissionUnknown);
+    attempt(Scenario::kBadEndpoint, direct, PaymentIssue::kQr);
   }
-  assert(posts == 2 && reads == 2);
-  auto unconfirmed = [&](Scenario s, PaymentIssue issue) {
-    scenario = s;
-    const unsigned before = posts;
-    assert(electricity_start_payment(Method::kWechat, 1230));
-    assert(electricity_take_payment_result(&result));
-    assert(!result.success && result.order_uncertain && !result.qr_text[0]);
-    assert(result.issue == issue);
-    assert(posts == before + 1 && reads == 2);
-    tick += 60000;
-  };
-  unconfirmed(Scenario::kConflict, PaymentIssue::kUnfinished);
-  unconfirmed(Scenario::kTimeout, PaymentIssue::kSubmissionUnknown);
-  unconfirmed(Scenario::kMismatch, PaymentIssue::kGateway);
-  unconfirmed(Scenario::kBadEndpoint, PaymentIssue::kQr);
+  const unsigned before_cancel = posts, before_recovery = reads;
   scenario = Scenario::kCancel;
   assert(electricity_start_payment(Method::kWechat, 1230));
   assert(!electricity_take_payment_result(&result));
@@ -263,7 +354,7 @@ int main() {
                                             id, "R1", 22, true));
   assert(electricity_take_payment_status(&status) && status.channel_confirmed);
   assert(status.state == State::kConfirmationPaused);
-  assert(posts == 7 && reads == 4);
+  assert(posts == before_cancel + 1 && reads == before_recovery + 2);
   PaymentSession session{};
   session.generation = payment_generation;
   session.room_id = "R1";
@@ -272,6 +363,6 @@ int main() {
   assert(!wait_for_payment_channel(&session));
   assert(electricity_take_payment_status(&status) && !status.channel_confirmed);
   assert(status.state == State::kVerificationPaused && !strcmp(status.order_id, id));
-  assert(posts == 7 && reads == 4);
-  puts("PASS: offline payment worker, both channels, one POST, cancel, recovery");
+  assert(posts == before_cancel + 1 && reads == before_recovery + 2);
+  puts("PASS: both channels, staged order and amount checks, one school POST, cancel, recovery");
 }
